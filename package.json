@@ -1,0 +1,120 @@
+{
+  "name": "@aicat/xchat",
+  "version": "0.1.2",
+  "type": "module",
+  "files": [
+    "index.ts",
+    "prepare.ts",
+    "x-api.ts",
+    "activity-stream.ts",
+    "crypto.ts",
+    "state.ts"
+  ],
+  "aicat": {
+    "api": 3,
+    "id": "xchat",
+    "entry": "index.ts",
+    "prepare": "prepare.ts",
+    "identityFields": [
+      "accountId"
+    ],
+    "selfField": "accountId",
+    "capabilities": {
+      "send": true
+    },
+    "fields": [
+      {
+        "key": "appBearerToken",
+        "label": "App Bearer Token",
+        "type": "secret",
+        "required": true
+      },
+      {
+        "key": "accessToken",
+        "label": "OAuth Access Token",
+        "type": "secret",
+        "required": true
+      },
+      {
+        "key": "refreshToken",
+        "label": "OAuth Refresh Token",
+        "type": "secret"
+      },
+      {
+        "key": "clientId",
+        "label": "OAuth Client ID",
+        "type": "string"
+      },
+      {
+        "key": "clientSecret",
+        "label": "OAuth Client Secret",
+        "type": "secret"
+      },
+      {
+        "key": "privateKeyB64",
+        "label": "XChat 私钥 (Base64)",
+        "type": "secret",
+        "required": true
+      },
+      {
+        "key": "signingKeyVersion",
+        "label": "签名密钥版本",
+        "type": "string",
+        "required": true
+      },
+      {
+        "key": "apiUrl",
+        "label": "X API 地址",
+        "type": "string"
+      },
+      {
+        "key": "accountId",
+        "label": "X 账号 ID",
+        "type": "string",
+        "required": true,
+        "prepared": true
+      }
+    ],
+    "statusMessages": {
+      "zh-Hans": {
+        "X_CONFIG_INVALID": "X 渠道配置不完整或无效，请检查凭据与密钥设置。",
+        "X_AUTH_EXPIRED": "X 授权已过期，请配置 OAuth 刷新凭据或重新授权。",
+        "X_TOKEN_REFRESH_FAILED": "X 令牌刷新失败，请检查 Client ID、Client Secret 与 Refresh Token。",
+        "X_ACCOUNT_CHANGED": "当前授权的 X 账号与已绑定账号不一致，请重新启用。",
+        "X_SUBSCRIPTION_FAILED": "无法检查或创建 X Activity Stream 私信订阅，请检查权限与额度。",
+        "X_STREAM_UNAUTHORIZED": "App Bearer Token 无效或无权访问 Activity Stream，稍后重试。",
+        "X_STREAM_RATE_LIMITED": "X Activity Stream 触发限流，已按服务端冷却时间等待重连。",
+        "X_STREAM_DISCONNECTED": "X Activity Stream 连接断开，正在退避重连。",
+        "X_API_RATE_LIMITED": "X API 触发限流，已按服务端冷却时间等待。",
+        "X_API_REQUEST_FAILED": "X API 请求失败，稍后自动重试。",
+        "X_CRYPTO_INIT_FAILED": "XChat 私钥或签名密钥版本无效，请检查配置。",
+        "X_INVALID_SAVED_STATE": "本地游标或状态文件损坏，已暂停读取。"
+      },
+      "en": {
+        "X_CONFIG_INVALID": "X channel configuration is incomplete or invalid.",
+        "X_AUTH_EXPIRED": "X authorization expired. Configure refresh credentials or re-authorize.",
+        "X_TOKEN_REFRESH_FAILED": "X token refresh failed. Check client ID, client secret, and refresh token.",
+        "X_ACCOUNT_CHANGED": "Authorized X account does not match the bound account. Re-enable the channel.",
+        "X_SUBSCRIPTION_FAILED": "Failed to verify or create X Activity Stream subscriptions.",
+        "X_STREAM_UNAUTHORIZED": "App Bearer Token is invalid or unauthorized for Activity Stream.",
+        "X_STREAM_RATE_LIMITED": "X Activity Stream rate-limited. Waiting for cooldown.",
+        "X_STREAM_DISCONNECTED": "X Activity Stream disconnected. Reconnecting with backoff.",
+        "X_API_RATE_LIMITED": "X API rate-limited. Waiting for cooldown.",
+        "X_API_REQUEST_FAILED": "X API request failed. Retrying shortly.",
+        "X_CRYPTO_INIT_FAILED": "Invalid XChat private key or signing key version.",
+        "X_INVALID_SAVED_STATE": "Saved cursor or state is invalid. Reading is paused."
+      }
+    }
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "e2e": "python3 e2e/run.py"
+  },
+  "dependencies": {
+    "@xdevplatform/chat-xdk-server": "^0.7.7"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "typescript": "5.9.3"
+  }
+}
