@@ -106,7 +106,7 @@ export class XApiClient {
   private readonly appBearerToken: string;
   private readonly clientId: string;
   private readonly clientSecret: string;
-  private readonly stateDirectory?: string;
+  private readonly stateDirectory: string;
   private readonly accountId?: string;
   private readonly fingerprint: string;
   private accessToken: string;
@@ -116,7 +116,7 @@ export class XApiClient {
   private refreshing: Promise<void> | null = null;
   private tokenRotated = false;
 
-  constructor(config: XConfig, stateDirectory?: string) {
+  constructor(config: XConfig, stateDirectory: string) {
     this.apiUrl = normalizeApiUrl(config.apiUrl);
     this.appBearerToken = (config.appBearerToken ?? "").trim();
     this.clientId = (config.clientId ?? "").trim();
@@ -126,7 +126,7 @@ export class XApiClient {
     this.stateDirectory = stateDirectory;
     this.accountId = config.accountId?.trim();
     this.fingerprint = oauthFingerprint(this.clientId, this.accessToken, this.refreshTokenValue);
-    if (this.stateDirectory && this.accountId) {
+    if (this.accountId) {
       const loaded = loadOAuthState(this.stateDirectory, this.accountId, this.fingerprint);
       this.oauthFile = loaded.file;
       if (loaded.state) {
@@ -158,7 +158,7 @@ export class XApiClient {
   }
 
   private async doRefresh(signal?: AbortSignal): Promise<void> {
-    if (this.stateDirectory && this.accountId) {
+    if (this.accountId) {
       const loaded = loadOAuthState(this.stateDirectory, this.accountId, this.fingerprint);
       if (loaded.state && loaded.state.accessToken !== this.accessToken) {
         this.accessToken = loaded.state.accessToken;

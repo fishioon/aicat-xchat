@@ -20,7 +20,7 @@
 - **XChat 私钥 (Base64)**：官方 SDK `exportKeys` 导出的私钥 Base64。
 - **签名密钥版本**：对应账号已注册的 `public_key_version`。
 - **X API 地址**：留空默认 `https://api.x.com`。
-- **X 账号 ID**：由启用前准备脚本调用 `/2/users/me` 自动校验并回填。
+- **X 账号 ID**：由渠道启动时调用 `/2/users/me` 自动校验并回填。
 
 ## 检查与验收
 
@@ -29,3 +29,10 @@ npm run check
 npm pack --ignore-scripts
 npm run e2e -- --aicat ../aicat
 ```
+
+### 账号展示资料
+
+X API 返回的昵称、username 和头像写入 Room 展示资料的 `members[peer]`，其中 peer 是已校验私信的发送者账号。
+`from` 始终是发送者 ID，`roomid` 是双方 ID 组成的会话 ID；绑定账号不能使用 `roomid`。
+宿主按发送者取资料并传给私云，昵称仅用于展示，不作为身份依据。
+E2E 产出 `identity-headers.json`，供 netcat Web 的账户绑定 E2E 继续验证完整链路。

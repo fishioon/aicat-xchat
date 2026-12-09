@@ -32,7 +32,7 @@ const report = {
   binarySHA256: createHash("sha256").update(fs.readFileSync(binary)).digest("hex"),
   checks: [],
   coverage:
-    "Actual NPM package installed through the headless desktop UI; real Bun channel host, prepare, Room storage, official @xdevplatform/chat-xdk-server WASM crypto, Codex app-server protocol fixture and authenticated aicat MCP; X API and Activity Stream replaced by an HTTP protocol fixture using public upstream test vectors. No live X account or real delivery.",
+    "Actual NPM package installed through the headless desktop UI; real Bun channel host, channel open, Room storage, official @xdevplatform/chat-xdk-server WASM crypto, Codex app-server protocol fixture and authenticated aicat MCP; X API and Activity Stream replaced by an HTTP protocol fixture using public upstream test vectors. No live X account or real delivery.",
 };
 const errors = [];
 let proc, browser, page, preview, rpcToken, port, run = 0;
@@ -95,6 +95,7 @@ async function createXFixture() {
   const convKey = Uint8Array.from(Buffer.from(vectors.conversation_key_b64, "base64"));
 
   const state = {
+    profileName: "Alice X",
     validAccessToken: INITIAL_ACCESS,
     validRefreshToken: INITIAL_REFRESH,
     refreshCount: 0,
@@ -233,7 +234,7 @@ async function createXFixture() {
 
       if (url.pathname === `/2/users/${PEER}` && req.method === "GET") {
         return reply(200, {
-          data: { id: PEER, name: "Alice X", username: "alice_x", profile_image_url: "https://pbs.twimg.com/profile_images/alice.png" },
+          data: { id: PEER, name: state.profileName, username: "alice_x", profile_image_url: "https://pbs.twimg.com/profile_images/alice.png" },
         });
       }
 
@@ -465,7 +466,7 @@ async function main() {
 
     await assert.rejects(rpc("SetExtensionEnabled", ["xchat", true]), /刷新失败|授权/);
     assert.equal((await extension()).enabled, false);
-    check("prepare rejects invalid credentials and leaves channel disabled without accountId");
+    check("channel open rejects invalid credentials and leaves channel disabled without accountId");
 
     await settings.locator("#channel-accessToken").fill(INITIAL_ACCESS);
     await settings.locator("#channel-clientSecret").fill(CLIENT_SECRET);
@@ -476,7 +477,7 @@ async function main() {
     await wait(async () => (await channel()).phase === "connected", "connected");
     assert.equal((await rpc("ReadExtensionConfig", ["xchat"])).settings.accountId, BOT);
     assert.equal(fixture.state.subscriptions.length, 2);
-    check("enabling runs prepare, fills accountId=2222, creates chat.received & chat.sent subscriptions, and connects Activity Stream");
+    check("enabling opens the channel, fills accountId=2222, creates chat.received & chat.sent subscriptions, and connects Activity Stream");
 
     const direct = await wait(() => roomOf(ROOM), "direct Room");
     await wait(async () => (await roomOf(ROOM)).presentation.name === "Alice X", "room presentation");
@@ -506,6 +507,17 @@ async function main() {
       "MCP messages_send result",
     );
     assert(mcpCall.ok && mcpCall.result.status === "sent" && mcpCall.result.result.confirmation === "x_api");
+    const thread = codexTrace().find(row => row.method === "thread/start");
+    const identityHeaders = Object.fromEntries(Object.entries(thread.params.config)
+      .filter(([key]) => key.startsWith("mcp_servers.aicat.http_headers."))
+      .map(([key, value]) => [key.slice("mcp_servers.aicat.http_headers.".length), value]));
+    assert.equal(identityHeaders["X-Aicat-Peer"], PEER);
+    assert.notEqual(identityHeaders["X-Aicat-Peer"], ROOM);
+    assert.deepEqual(JSON.parse(Buffer.from(identityHeaders["X-Aicat-Peer-Profile"], "base64url")), {
+      name: "Alice X", username: "alice_x", avatar: "https://pbs.twimg.com/profile_images/alice.png",
+    });
+    fs.writeFileSync(path.join(root, "identity-headers.json"), JSON.stringify(identityHeaders, null, 2));
+    check("verified sender ID and its profile reach fixed MCP headers, conversation ID is never used as account ID");
     await wait(
       () => history(direct).some((row) => row.self && row.text.content === "自动回复 你好 XChat" && row.from === BOT),
       "self echo",
@@ -541,6 +553,27 @@ async function main() {
     await pause(1200);
     assert.equal(fixture.state.sends.length, 3);
     check("restart preserves cursor & deduplication without replaying previous messages");
+
+    fixture.state.profileName = "Alice Updated";
+    fixture.addMessage(PEER, "更新身份资料");
+    await wait(() => fixture.state.sends.length === 4, "reply after profile refresh");
+    const resumed = codexTrace().filter(row => row.method === "thread/resume").at(-1);
+    const resumedProfile = resumed.params.config["mcp_servers.aicat.http_headers.X-Aicat-Peer-Profile"];
+    assert.equal(JSON.parse(Buffer.from(resumedProfile, "base64url")).name, "Alice Updated");
+    assert.equal(resumed.params.config["mcp_servers.aicat.http_headers.X-Aicat-Peer"], PEER);
+    check("resumed Room refreshes sender profile while preserving stable account identity");
+    await pause(1200);
+    await rpc("SetExtensionEnabled", ["xchat", false]);
+    fixture.state.profileName = "Alice Current";
+    await rpc("SetExtensionEnabled", ["xchat", true]);
+    await wait(async () => (await channel()).phase === "connected", "profile reconnect");
+    fixture.addMessage(PEER, "再次更新身份资料");
+    await wait(() => fixture.state.sends.length === 5, "reply with refreshed live-thread headers");
+    const updated = codexTrace().filter(row => row.method === "thread/resume").at(-1);
+    assert.equal(updated.params.threadId, resumed.params.threadId);
+    assert.equal(JSON.parse(Buffer.from(updated.params.config["mcp_servers.aicat.http_headers.X-Aicat-Peer-Profile"], "base64url")).name, "Alice Current");
+    assert(codexTrace().some(row => row.method === "thread/unsubscribe" && row.params.threadId === resumed.params.threadId));
+    check("loaded Codex thread reapplies changed profile headers without changing sender or thread");
 
     assert.deepEqual(errors, []);
     report.passed = true;

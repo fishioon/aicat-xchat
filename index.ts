@@ -14,11 +14,21 @@ import { sleep, XApiClient, XApiError, type XConfig } from "./x-api";
 
 type API = {
   stateDirectory: string;
-  configuration: XConfig & { accountId: string };
+  configuration: XConfig;
+  userInitiated: boolean;
   signal: AbortSignal;
   updateRoom(presentation: Record<string, unknown>): Promise<unknown>;
   publish(messages: Record<string, unknown>[]): Promise<unknown>;
   status(phase: string, error?: string): void;
+};
+
+const errorMessages: Record<string, string> = {
+  X_CONFIG_INVALID: "请先填写并保存 App Bearer Token、OAuth Access Token、XChat 私钥和签名密钥版本",
+  X_AUTH_EXPIRED: "X 授权已过期，请检查 OAuth Token 或配置刷新凭据",
+  X_TOKEN_REFRESH_FAILED: "X 令牌刷新失败，请检查 Client ID、Client Secret 和 Refresh Token",
+  X_SUBSCRIPTION_FAILED: "无法检查或创建 X Activity Stream 私信订阅，请检查 dm.read 权限与额度",
+  X_STREAM_UNAUTHORIZED: "App Bearer Token 无效或无权访问 Activity Stream",
+  X_CRYPTO_INIT_FAILED: "XChat 私钥或签名密钥版本无效，请检查 Base64 编码与版本号",
 };
 
 type Presented = { signature: string; checked: number };
@@ -37,8 +47,8 @@ const httpsUrl = (value: unknown) => {
 };
 
 export function createChannel(api: API) {
-  const config = api.configuration;
-  const accountId = (config.accountId ?? "").trim();
+  const config = { ...api.configuration };
+  let accountId = (config.accountId ?? "").trim();
   const controller = new AbortController();
   const signal = AbortSignal.any([api.signal, controller.signal]);
   const presented = new Map<string, Presented>();
@@ -49,7 +59,6 @@ export function createChannel(api: API) {
   let stopped: Record<string, boolean> = {};
   let client: XApiClient;
   let crypto: XChatCrypto;
-  let initialized = false;
   let running: Promise<void> = Promise.resolve();
   let cryptoQueue: Promise<void> = Promise.resolve();
 
@@ -73,25 +82,15 @@ export function createChannel(api: API) {
       (profile?.username ? sanitizeText(`@${profile.username}`) : "") ||
       peer;
     const avatar = httpsUrl(profile?.profile_image_url);
-    const presentation = { roomid: room, name: displayName, avatar, kind: "direct" };
+    const presentation = {
+      roomid: room, name: displayName, avatar, kind: "direct",
+      members: { [peer]: { name: sanitizeText(profile?.name), username: sanitizeText(profile?.username), avatar } },
+    };
     const signature = JSON.stringify(presentation);
     if (known?.signature !== signature) {
       await api.updateRoom(presentation);
     }
     presented.set(room, { signature, checked: Date.now() });
-  }
-
-  async function ensureInitialized() {
-    if (initialized) return;
-    await withCryptoLock(async () => {
-      if (initialized) return;
-      await crypto.init();
-      const me = await client.getMe(signal);
-      if (me.id !== accountId) throw new XApiError("X_ACCOUNT_CHANGED", "Authorized X account changed");
-      await crypto.ensureSigningKeys([accountId], true, signal);
-      await client.ensureSubscriptions(accountId, signal);
-      initialized = true;
-    });
   }
 
   async function handleEnvelope(envelope: ActivityEnvelope) {
@@ -202,7 +201,6 @@ export function createChannel(api: API) {
   async function loop() {
     while (!signal.aborted) {
       try {
-        await ensureInitialized();
         await runActivityStream({
           apiUrl: client.apiUrl,
           appBearerToken: client.getAppBearerToken(),
@@ -229,21 +227,47 @@ export function createChannel(api: API) {
   }
 
   return {
-    open() {
-      if (!accountId || !config.appBearerToken?.trim() || !config.accessToken?.trim() || !config.privateKeyB64?.trim() || !config.signingKeyVersion?.trim()) {
-        throw new Error("X_CONFIG_INVALID");
+    async open() {
+      try {
+        if (!config.appBearerToken?.trim() || !config.accessToken?.trim() || !config.privateKeyB64?.trim() || !config.signingKeyVersion?.trim()) {
+          throw new XApiError("X_CONFIG_INVALID");
+        }
+        const opening = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+        client = new XApiClient(config, api.stateDirectory);
+        const me = await client.getMe(opening);
+        if (!api.userInitiated && me.id !== accountId) throw new XApiError("X_ACCOUNT_CHANGED");
+        accountId = me.id;
+        config.accountId = accountId;
+        const rotated = client.rotatedTokens;
+        if (rotated) {
+          config.accessToken = rotated.accessToken;
+          if (rotated.refreshToken) config.refreshToken = rotated.refreshToken;
+        }
+        client = new XApiClient(config, api.stateDirectory);
+        crypto = new XChatCrypto(accountId, config.privateKeyB64.trim(), config.signingKeyVersion.trim(), client);
+        await crypto.init();
+        await crypto.ensureSigningKeys([accountId], true, opening);
+        await client.ensureSubscriptions(accountId, opening);
+
+        fs.mkdirSync(api.stateDirectory, { recursive: true, mode: 0o700 });
+        const loadedCursor = loadCursor(api.stateDirectory, accountId);
+        cursorFile = loadedCursor.file;
+        cursor = loadedCursor.state;
+        const loadedStopped = loadStopped(api.stateDirectory, accountId);
+        stoppedFile = loadedStopped.file;
+        stopped = loadedStopped.stopped;
+        const values: Record<string, string> = { accountId };
+        const tokens = client.rotatedTokens ?? rotated;
+        if (tokens) {
+          values.accessToken = tokens.accessToken;
+          if (tokens.refreshToken) values.refreshToken = tokens.refreshToken;
+        }
+        running = loop();
+        return { values };
+      } catch (error) {
+        if (error instanceof XApiError) throw Error(errorMessages[error.code] ?? error.message);
+        throw error;
       }
-      fs.mkdirSync(api.stateDirectory, { recursive: true, mode: 0o700 });
-      const loadedCursor = loadCursor(api.stateDirectory, accountId);
-      cursorFile = loadedCursor.file;
-      cursor = loadedCursor.state;
-      const loadedStopped = loadStopped(api.stateDirectory, accountId);
-      stoppedFile = loadedStopped.file;
-      stopped = loadedStopped.stopped;
-      client = new XApiClient(config, api.stateDirectory);
-      crypto = new XChatCrypto(accountId, config.privateKeyB64, config.signingKeyVersion, client);
-      running = loop();
-      return { opened: true };
     },
 
     async send(event: any) {
@@ -259,25 +283,12 @@ export function createChannel(api: API) {
       if (!peer) throw new Error("X supports one-to-one conversation IDs only");
       if (stopped[room]) throw new Error("X automatic replies are stopped for this conversation");
 
-      await ensureInitialized();
       const messageId = await withCryptoLock(async () => {
         const encrypted = await crypto.encryptTextMessage(room, peer, data.text.content, signal);
         await client.sendMessage(room, encrypted, signal);
         return encrypted.message_id;
       });
       return { chatId: room, channel: "xchat", confirmation: "x_api", messageId };
-    },
-
-    observe() {
-      return {
-        accountId,
-        initialized,
-        baseline: cursor?.baseline ?? 0,
-        rememberedEvents: cursor?.events.length ?? 0,
-        rememberedMessages: cursor?.messages.length ?? 0,
-        stoppedRooms: Object.keys(stopped).length,
-        presentedRooms: presented.size,
-      };
     },
 
     async close() {
