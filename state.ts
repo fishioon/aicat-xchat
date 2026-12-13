@@ -50,6 +50,32 @@ export function savePrivateJSON(filePath: string, value: unknown): void {
   }
 }
 
+export const MAX_TIMER_MS = 2_147_483_647;
+
+export type StreamLimit = {
+  scope: string;
+  window: string;
+  limit: number;
+  remaining: number;
+  retryAt: number;
+};
+
+export function loadStreamLimit(directory: string, apiUrl: string, appToken: string) {
+  const key = createHash("sha256").update(apiUrl + "\0" + appToken).digest("hex");
+  const file = path.join(directory, `stream-limit-${key}.json`);
+  if (fs.existsSync(file)) {
+    try {
+      const saved: StreamLimit = JSON.parse(fs.readFileSync(file, "utf8"));
+      const wait = saved?.retryAt - Date.now();
+      if (Number.isSafeInteger(wait) && wait > 0 && wait <= MAX_TIMER_MS) {
+        return { file, saved };
+      }
+    } catch {
+    }
+  }
+  return { file, saved: null };
+}
+
 export function loadCursor(stateDirectory: string, accountId: string): { file: string; state: CursorState } {
   const file = path.join(stateDirectory, `cursor-${accountHash(accountId)}.json`);
   if (!fs.existsSync(file)) {
@@ -111,13 +137,16 @@ export function loadStopped(stateDirectory: string, accountId: string): { file: 
   return { file, stopped };
 }
 
+export function oauthPath(stateDirectory: string, accountId: string): string {
+  return path.join(stateDirectory, `oauth-${accountHash(accountId)}.json`);
+}
+
 export function loadOAuthState(
   stateDirectory: string,
   accountId: string,
   fingerprint: string,
-): { file: string; state: OAuthState | null } {
-  const file = path.join(stateDirectory, `oauth-${accountHash(accountId)}.json`);
-  if (!fs.existsSync(file)) return { file, state: null };
+): OAuthState | null {
+  const file = oauthPath(stateDirectory, accountId);
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<OAuthState> | null;
     if (
@@ -129,20 +158,17 @@ export function loadOAuthState(
       parsed.accessToken.length > 0
     ) {
       return {
-        file,
-        state: {
-          version: 1,
-          accountId,
-          configFingerprint: fingerprint,
-          accessToken: parsed.accessToken,
-          refreshToken: typeof parsed.refreshToken === "string" ? parsed.refreshToken : "",
-          expiresAt: typeof parsed.expiresAt === "string" ? parsed.expiresAt : undefined,
-        },
+        version: 1,
+        accountId,
+        configFingerprint: fingerprint,
+        accessToken: parsed.accessToken,
+        refreshToken: typeof parsed.refreshToken === "string" ? parsed.refreshToken : "",
+        expiresAt: typeof parsed.expiresAt === "string" ? parsed.expiresAt : undefined,
       };
     }
   } catch {
   }
-  return { file, state: null };
+  return null;
 }
 
 export function writeQuarantine(stateDirectory: string, roomId: string, eventId: string): void {

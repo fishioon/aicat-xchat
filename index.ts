@@ -9,6 +9,7 @@ import {
   savePrivateJSON,
   writeQuarantine,
   type CursorState,
+  type StreamLimit,
 } from "./state";
 import { sleep, XApiClient, XApiError, type XConfig } from "./x-api";
 
@@ -19,7 +20,7 @@ type API = {
   signal: AbortSignal;
   updateRoom(presentation: Record<string, unknown>): Promise<unknown>;
   publish(messages: Record<string, unknown>[]): Promise<unknown>;
-  status(phase: string, error?: string): void;
+  status(phase: string, error?: string, rateLimit?: StreamLimit): void;
 };
 
 const errorMessages: Record<string, string> = {
@@ -47,7 +48,7 @@ const httpsUrl = (value: unknown) => {
 };
 
 export function createChannel(api: API) {
-  const config = { ...api.configuration };
+  const config = api.configuration;
   let accountId = (config.accountId ?? "").trim();
   const controller = new AbortController();
   const signal = AbortSignal.any([api.signal, controller.signal]);
@@ -202,12 +203,13 @@ export function createChannel(api: API) {
     while (!signal.aborted) {
       try {
         await runActivityStream({
+          stateDirectory: api.stateDirectory,
           apiUrl: client.apiUrl,
           appBearerToken: client.getAppBearerToken(),
           signal,
           onConnected: () => api.status("connected"),
           onEvent: handleEnvelope,
-          onError: (code) => api.status("error", code),
+          onError: (code, limit) => api.status("error", code, limit),
         });
       } catch (error) {
         if (signal.aborted) return;
@@ -237,13 +239,7 @@ export function createChannel(api: API) {
         const me = await client.getMe(opening);
         if (!api.userInitiated && me.id !== accountId) throw new XApiError("X_ACCOUNT_CHANGED");
         accountId = me.id;
-        config.accountId = accountId;
-        const rotated = client.rotatedTokens;
-        if (rotated) {
-          config.accessToken = rotated.accessToken;
-          if (rotated.refreshToken) config.refreshToken = rotated.refreshToken;
-        }
-        client = new XApiClient(config, api.stateDirectory);
+        client.bindAccount(accountId);
         crypto = new XChatCrypto(accountId, config.privateKeyB64.trim(), config.signingKeyVersion.trim(), client);
         await crypto.init();
         await crypto.ensureSigningKeys([accountId], true, opening);
@@ -256,14 +252,9 @@ export function createChannel(api: API) {
         const loadedStopped = loadStopped(api.stateDirectory, accountId);
         stoppedFile = loadedStopped.file;
         stopped = loadedStopped.stopped;
-        const values: Record<string, string> = { accountId };
-        const tokens = client.rotatedTokens ?? rotated;
-        if (tokens) {
-          values.accessToken = tokens.accessToken;
-          if (tokens.refreshToken) values.refreshToken = tokens.refreshToken;
-        }
+        api.status("connecting");
         running = loop();
-        return { values };
+        return { values: { accountId } };
       } catch (error) {
         if (error instanceof XApiError) throw Error(errorMessages[error.code] ?? error.message);
         throw error;

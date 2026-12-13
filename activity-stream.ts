@@ -1,3 +1,4 @@
+import { loadStreamLimit, savePrivateJSON, type StreamLimit } from "./state";
 import { rateReset, sleep, XApiError } from "./x-api";
 
 export type ActivityEnvelope = {
@@ -14,12 +15,13 @@ export type ActivityEnvelope = {
 };
 
 export type ActivityStreamOptions = {
+  stateDirectory: string;
   apiUrl: string;
   appBearerToken: string;
   signal: AbortSignal;
   onConnected?: () => void;
   onEvent: (event: ActivityEnvelope) => Promise<void>;
-  onError?: (code: string, message: string) => void;
+  onError?: (code: string, limit?: StreamLimit) => void;
 };
 
 const HEADER_TIMEOUT_MS = 45_000;
@@ -27,9 +29,36 @@ const IDLE_TIMEOUT_MS = 90_000;
 const BACKFILL_MS = 5 * 60 * 1000;
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
 
+async function streamLimit(resp: Response): Promise<StreamLimit> {
+  const text = await resp.text().catch(() => "");
+  let data: Record<string, unknown> | null = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+  }
+  const headers = resp.headers;
+  const number = (value: unknown) => {
+    const n = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+    return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : -1;
+  };
+  const scope = data?.limit_scope;
+  const window = data?.limit_window;
+  const reason = data ? [data.title, data.detail, data.type].filter(v => typeof v === "string").join(" ") : text;
+  const connectionLimit = /too[ -]?many[ -]?connections|connection[ -]?limit|maximum.{0,50}connections/i.test(reason);
+  return {
+    scope: connectionLimit ? "connections" : scope === "app" || scope === "user" ? scope : "unknown",
+    window: typeof window === "string" && /^\d+[smh]$/.test(window) ? window : "unknown",
+    limit: number(data?.limit ?? headers.get("x-rate-limit-limit")),
+    remaining: number(data?.remaining ?? headers.get("x-rate-limit-remaining")),
+    retryAt: rateReset(headers, number(data?.reset), number(data?.retry_after)),
+  };
+}
+
 export async function runActivityStream(options: ActivityStreamOptions): Promise<void> {
   let failures = 0;
-  let retryAt = 0;
+  const { file, saved } = loadStreamLimit(options.stateDirectory, options.apiUrl, options.appBearerToken);
+  let retryAt = saved?.retryAt ?? 0;
+  if (saved) options.onError?.("X_STREAM_RATE_LIMITED", saved);
 
   const markFailed = (explicitRetryAt?: number) => {
     failures = Math.min(failures + 1, 7);
@@ -68,7 +97,20 @@ export async function runActivityStream(options: ActivityStreamOptions): Promise
       clearTimeout(headerTimer);
       if (options.signal.aborted) return;
       markFailed();
-      options.onError?.("X_STREAM_DISCONNECTED", "X Activity Stream connection failed");
+      options.onError?.("X_STREAM_DISCONNECTED");
+      continue;
+    }
+    if (resp.status === 429) {
+      const limit = await streamLimit(resp);
+      clearTimeout(headerTimer);
+      if (options.signal.aborted) return;
+      markFailed(limit.retryAt);
+      options.onError?.("X_STREAM_RATE_LIMITED", limit);
+      try {
+        savePrivateJSON(file, limit);
+      } catch {
+        await sleep(Math.max(0, retryAt - Date.now()), options.signal);
+      }
       continue;
     }
     clearTimeout(headerTimer);
@@ -78,16 +120,12 @@ export async function runActivityStream(options: ActivityStreamOptions): Promise
         await resp.body?.cancel();
       } catch {
       }
-      if (resp.status === 429) {
-        const nextRetry = rateReset(resp.headers);
-        markFailed(nextRetry);
-        options.onError?.("X_STREAM_RATE_LIMITED", "X Activity Stream rate-limited");
-      } else if (resp.status === 401 || resp.status === 403) {
+      if (resp.status === 401 || resp.status === 403) {
         markFailed(Date.now() + 60_000);
-        options.onError?.("X_STREAM_UNAUTHORIZED", `X Activity Stream returned HTTP ${resp.status}`);
+        options.onError?.("X_STREAM_UNAUTHORIZED");
       } else {
         markFailed();
-        options.onError?.("X_STREAM_DISCONNECTED", `X Activity Stream returned HTTP ${resp.status}`);
+        options.onError?.("X_STREAM_DISCONNECTED");
       }
       continue;
     }
@@ -138,9 +176,8 @@ export async function runActivityStream(options: ActivityStreamOptions): Promise
     } catch (error) {
       if (options.signal.aborted) return;
       const code = error instanceof XApiError ? error.code : "X_STREAM_DISCONNECTED";
-      const message = error instanceof Error ? error.message : "X Activity Stream disconnected";
       markFailed();
-      options.onError?.(code, message);
+      options.onError?.(code);
       continue;
     } finally {
       if (idleTimer) clearTimeout(idleTimer);
@@ -152,6 +189,6 @@ export async function runActivityStream(options: ActivityStreamOptions): Promise
 
     if (options.signal.aborted) return;
     markFailed();
-    options.onError?.("X_STREAM_DISCONNECTED", "X Activity Stream closed by server");
+    options.onError?.("X_STREAM_DISCONNECTED");
   }
 }

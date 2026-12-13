@@ -13,6 +13,12 @@ const root = path.resolve(process.argv[4] || "build/xchat-" + Date.now());
 fs.mkdirSync(root, { recursive: true, mode: 0o700 });
 const home = path.join(root, "home");
 fs.mkdirSync(home, { mode: 0o700 });
+fs.writeFileSync(path.join(home, "providers.json"), JSON.stringify({ providers: [
+  { id: "fixture", name: "Channel fixture", baseUrl: "http://127.0.0.1:1/v1", key: "fixture-key" },
+] }), { mode: 0o600 });
+fs.writeFileSync(path.join(home, "provider-models.json"), JSON.stringify({
+  fixture: { models: [{ id: "fixture" }], syncedAt: new Date().toISOString() },
+}));
 
 const vectors = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures/sdk_vectors.json"), "utf8"));
 const BOT = "2222";
@@ -20,9 +26,7 @@ const PEER = "1111";
 const ROOM = "1111-2222";
 const APP_TOKEN = "fixture-app-token";
 const INITIAL_ACCESS = "fixture-access-1";
-const REFRESHED_ACCESS = "fixture-access-2";
 const INITIAL_REFRESH = "fixture-refresh-1";
-const ROTATED_REFRESH = "fixture-refresh-2";
 const CLIENT_ID = "fixture-client-id";
 const CLIENT_SECRET = "fixture-client-secret";
 
@@ -101,6 +105,9 @@ async function createXFixture() {
     refreshCount: 0,
     subscriptions: [],
     streamConnections: 0,
+    requests: [],
+    failSubscription: false,
+    holdStream: false,
     streamClients: new Set(),
     queuedEvents: [],
     sends: [],
@@ -159,7 +166,19 @@ async function createXFixture() {
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, "http://x-fixture");
+    state.requests.push({ method: req.method, path: url.pathname, at: Date.now() });
     if (url.pathname === "/2/activity/stream") {
+      if (state.connectionLimit) {
+        state.connectionLimit = false;
+        res.writeHead(429, { "retry-after": "1", "x-rate-limit-limit": "450", "x-rate-limit-remaining": "428" });
+        res.end("Too many connections");
+        return;
+      }
+      if (state.holdStream) {
+        state.holdStream = false;
+        state.held = res;
+        return;
+      }
       if (url.searchParams.get("backfill_minutes")) {
         res.writeHead(400);
         res.end();
@@ -209,8 +228,8 @@ async function createXFixture() {
           return reply(401, { error: "invalid_grant" });
         }
         state.refreshCount += 1;
-        state.validAccessToken = REFRESHED_ACCESS;
-        state.validRefreshToken = ROTATED_REFRESH;
+        state.validAccessToken = "fixture-access-" + (state.refreshCount + 1);
+        state.validRefreshToken = "fixture-refresh-" + (state.refreshCount + 1);
         return reply(200, {
           token_type: "bearer",
           access_token: state.validAccessToken,
@@ -221,6 +240,10 @@ async function createXFixture() {
 
       if (url.pathname === "/2/activity/subscriptions" && req.method === "GET") {
         if (req.headers.authorization !== "Bearer " + APP_TOKEN) return reply(401, { error: "unauthorized" });
+        if (state.failSubscription) {
+          state.failSubscription = false;
+          return reply(503, {});
+        }
         return reply(200, { data: state.subscriptions, meta: {} });
       }
 
@@ -456,7 +479,7 @@ async function main() {
     await settings.locator("#channel-apiUrl").fill(apiUrl);
     await settings.locator("form > .acts button").click();
     const credentialFile = path.join(home, "credentials/xchat.json");
-    await wait(() => fs.existsSync(credentialFile), "credentials saved");
+    await wait(async () => (await rpc("ReadExtensionConfig", ["xchat"])).settings.apiUrl === apiUrl, "channel config saved");
     assert.equal(fs.statSync(credentialFile).mode & 0o777, 0o600);
     const aicatYaml = fs.readFileSync(path.join(home, "aicat.yaml"), "utf8");
     assert(!aicatYaml.includes(APP_TOKEN));
@@ -473,11 +496,21 @@ async function main() {
     await settings.locator("form > .acts button").click();
     await wait(() => JSON.parse(fs.readFileSync(credentialFile, "utf8")).values.accessToken === INITIAL_ACCESS, "token updated");
 
+    const { state } = fixture;
+    state.validAccessToken = "expired-at-first-enable";
+    state.requests.length = 0;
     await page.locator("#feature-xchat").click();
     await wait(async () => (await channel()).phase === "connected", "connected");
     assert.equal((await rpc("ReadExtensionConfig", ["xchat"])).settings.accountId, BOT);
     assert.equal(fixture.state.subscriptions.length, 2);
     check("enabling opens the channel, fills accountId=2222, creates chat.received & chat.sent subscriptions, and connects Activity Stream");
+
+    assert.equal(state.refreshCount, 1);
+    assert.equal(state.streamConnections, 1);
+    const credentials = JSON.parse(fs.readFileSync(credentialFile, "utf8")).values;
+    assert.equal(credentials.accessToken, INITIAL_ACCESS);
+    assert.equal(credentials.refreshToken, INITIAL_REFRESH);
+    check("first enable refreshes expired credentials before account discovery without writing rotated secrets to the host");
 
     const direct = await wait(() => roomOf(ROOM), "direct Room");
     await wait(async () => (await roomOf(ROOM)).presentation.name === "Alice X", "room presentation");
@@ -498,7 +531,7 @@ async function main() {
     assert(!history(direct).some((row) => row.msgid === "x:" + badSig.messageId));
     check("historical message is stored without triggering Agent, room presentation updates from X profile, and forged signature is quarantined");
 
-    await rpc("UpdateRoomSettings", [direct.id, { ...direct.settings, automatic: true }]);
+    await rpc("UpdateRoomSettings", [direct.id, { ...direct.settings, automatic: true, model: "fixture/fixture" }]);
     const hello = fixture.addMessage(PEER, "你好 XChat");
     await wait(() => fixture.state.sends.length === 1, "first encrypted reply");
     assert.equal(fixture.state.sends[0].text, "自动回复 你好 XChat");
@@ -527,10 +560,19 @@ async function main() {
     assert(history(direct).some((row) => row.msgid === "x:" + hello.messageId && !row.self && !row.historical));
     check("end-to-end encrypted DM → Room → Codex → MCP messages_send → encrypted X reply → self echo stored without retrigger");
 
+    await stop();
+    state.requests.length = 0;
+    await start();
+    await wait(async () => (await channel()).phase === "connected", "reopen using the first rotated token");
+    assert.equal(state.refreshCount, 1);
+    assert.equal(state.requests.filter(r => r.path === "/2/users/me").length, 1);
+    assert.equal(state.requests.filter(r => r.path === "/2/activity/stream").length, 1);
+    check("restart reuses the token rotated before account discovery");
+
     fixture.state.validAccessToken = "expired-old-token";
     fixture.addMessage(PEER, "触发刷新");
     await wait(() => fixture.state.sends.length === 2, "reply after 401 refresh");
-    assert.equal(fixture.state.refreshCount, 1);
+    assert.equal(fixture.state.refreshCount, 2);
     assert.equal(fixture.state.sends[1].text, "自动回复 触发刷新");
     check("OAuth 401 automatically refreshes token, persists rotated tokens, and completes encrypted reply");
 
@@ -548,8 +590,68 @@ async function main() {
 
     await page.screenshot({ path: path.join(root, "enabled-connected.png"), fullPage: true });
     await stop();
+    state.requests.length = 0;
+    state.validAccessToken = "expired-at-restart";
     await start();
+    await wait(async () => (await channel()).phase === "connected" && state.streamClients.size === 1, "restart after OAuth rotation");
+    await openExtension();
+    await page.locator("#xchat-status").filter({ hasText: "已连接" }).waitFor();
+    await page.screenshot({ path: path.join(root, "oauth-restart.png") });
+    report.oauthRestartRequests = state.requests.slice();
+    assert.equal(state.refreshCount, 3);
+    assert.deepEqual(state.requests.map(r => r.path), [
+      "/2/users/me", "/2/oauth2/token", "/2/users/me", "/2/users/" + BOT + "/public_keys",
+      "/2/activity/subscriptions", "/2/activity/stream",
+    ]);
+    assert(!fs.readFileSync(path.join(root, "app-" + run + ".log"), "utf8").includes("channel=xchat phase=error"));
+    assert.deepEqual(JSON.parse(fs.readFileSync(credentialFile, "utf8")).values, credentials);
+    check("expired token at restart refreshes once and opens exactly one stream without a host retry");
+
+    await stop();
+    state.requests.length = 0;
+    state.failSubscription = true;
+    state.holdStream = true;
+    await start();
+    await openExtension();
+    await wait(() => state.held, "stream request pending");
+    await wait(async () => (await channel()).pid, "channel bound");
+    assert.equal((await channel()).phase, "connecting");
+    const status = page.locator("#xchat-status");
+    await status.filter({ hasText: "正在连接" }).waitFor();
+    await page.screenshot({ path: path.join(root, "stream-pending.png") });
+    assert.deepEqual(state.requests.map(r => r.path), [
+      "/2/users/me", "/2/users/" + BOT + "/public_keys",
+      "/2/activity/subscriptions", "/2/activity/subscriptions", "/2/activity/stream",
+    ]);
+    assert.equal(state.refreshCount, 3);
+    check("503 retries only the subscription lookup and pending stream never reports connected");
+    const limitedAt = Date.now();
+    state.held.writeHead(429, { "retry-after": "5", "content-type": "application/problem+json" });
+    state.held.end(JSON.stringify({
+      limit_scope: "app", limit_window: "15m", limit: 450, remaining: 0,
+      detail: "secret-fixture-detail", retry_after: 5,
+    }));
+    await wait(async () => (await channel()).error === "X_STREAM_RATE_LIMITED", "stream cooldown");
+    await status.filter({ hasText: "限流" }).waitFor();
+    assert.equal(await page.locator(".xd-state-text").innerText(), "未连接");
+    await page.screenshot({ path: path.join(root, "stream-limited.png") });
+    const log = fs.readFileSync(path.join(root, "app-" + run + ".log"), "utf8");
+    assert(!log.includes("secret-fixture-detail") && !log.includes(APP_TOKEN));
+    assert(!log.includes("channel=xchat phase=connected"));
+    assert.match(log, /scope=app window=15m limit=450 remaining=0 retryAt=/);
+    await stop();
+    await start();
+    await wait(async () => (await channel()).error === "X_STREAM_RATE_LIMITED", "cooldown survives restart");
     await wait(async () => (await channel()).phase === "connected", "reconnected after restart");
+    await openExtension();
+    await page.locator("#xchat-status").filter({ hasText: "已连接" }).waitFor();
+    await page.screenshot({ path: path.join(root, "stream-restored.png") });
+    const streams = state.requests.filter(r => r.path === "/2/activity/stream");
+    assert.equal(streams.length, 2);
+    assert(streams[1].at - limitedAt >= 5000);
+    assert.equal(state.streamClients.size, 1);
+    report.reconnectRequests = state.requests.slice();
+    check("stream 429 logs safe quota fields, respects cooldown across restart and opens one live stream");
     await pause(1200);
     assert.equal(fixture.state.sends.length, 3);
     check("restart preserves cursor & deduplication without replaying previous messages");
@@ -565,8 +667,13 @@ async function main() {
     await pause(1200);
     await rpc("SetExtensionEnabled", ["xchat", false]);
     fixture.state.profileName = "Alice Current";
+    state.connectionLimit = true;
     await rpc("SetExtensionEnabled", ["xchat", true]);
+    await wait(async () => (await channel()).error === "X_STREAM_RATE_LIMITED", "connection limit reported");
     await wait(async () => (await channel()).phase === "connected", "profile reconnect");
+    const reconnectLog = fs.readFileSync(path.join(root, "app-" + run + ".log"), "utf8");
+    assert.match(reconnectLog, /scope=connections window=unknown limit=450 remaining=428 retryAt=/);
+    check("plain-text connection limit is distinguished from exhausted request quota");
     fixture.addMessage(PEER, "再次更新身份资料");
     await wait(() => fixture.state.sends.length === 5, "reply with refreshed live-thread headers");
     const updated = codexTrace().filter(row => row.method === "thread/resume").at(-1);

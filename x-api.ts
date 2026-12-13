@@ -1,4 +1,4 @@
-import { loadOAuthState, oauthFingerprint, savePrivateJSON, type OAuthState } from "./state";
+import { MAX_TIMER_MS, loadOAuthState, oauthFingerprint, oauthPath, savePrivateJSON, type OAuthState } from "./state";
 
 export type XConfig = {
   appBearerToken: string;
@@ -52,34 +52,13 @@ export function rateBucket(method: string, route: string): string {
   return `${method} ${parts.join("/")}`;
 }
 
-export function rateReset(headers: Headers): number {
+export function rateReset(headers: Headers, reset = 0, delay = 0): number {
   const now = Date.now();
-  let next = now + 60_000;
-  let known = false;
-  const resetHeader = headers.get("x-rate-limit-reset");
-  if (resetHeader) {
-    const unixSec = Number.parseInt(resetHeader, 10);
-    if (Number.isFinite(unixSec) && unixSec * 1000 > now) {
-      next = unixSec * 1000;
-      known = true;
-    }
-  }
-  const retryAfter = headers.get("retry-after");
-  if (retryAfter) {
-    const seconds = Number.parseInt(retryAfter, 10);
-    if (Number.isFinite(seconds) && seconds > 0 && String(seconds) === retryAfter.trim()) {
-      const candidate = now + seconds * 1000;
-      if (!known || candidate > next) next = candidate;
-      known = true;
-    } else {
-      const parsed = Date.parse(retryAfter);
-      if (Number.isFinite(parsed) && parsed > now) {
-        if (!known || parsed > next) next = parsed;
-        known = true;
-      }
-    }
-  }
-  return next + 1000;
+  const retry = headers.get("retry-after")?.trim();
+  const retryAt = retry && !/^\d+$/.test(retry) ? Date.parse(retry) : now + Number(retry) * 1000;
+  const times = [Number(headers.get("x-rate-limit-reset")) * 1000, retryAt, reset * 1000, now + delay * 1000];
+  const valid = times.filter(time => time > now && time - now <= MAX_TIMER_MS - 1000);
+  return (valid.length ? Math.max(...valid) : now + 60_000) + 1000;
 }
 
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -107,11 +86,11 @@ export class XApiClient {
   private readonly clientId: string;
   private readonly clientSecret: string;
   private readonly stateDirectory: string;
-  private readonly accountId?: string;
+  private accountId?: string;
   private readonly fingerprint: string;
   private accessToken: string;
   private refreshTokenValue: string;
-  private oauthFile?: string;
+  private expiresAt?: string;
   private readonly retryAt = new Map<string, number>();
   private refreshing: Promise<void> | null = null;
   private tokenRotated = false;
@@ -128,18 +107,30 @@ export class XApiClient {
     this.fingerprint = oauthFingerprint(this.clientId, this.accessToken, this.refreshTokenValue);
     if (this.accountId) {
       const loaded = loadOAuthState(this.stateDirectory, this.accountId, this.fingerprint);
-      this.oauthFile = loaded.file;
-      if (loaded.state) {
-        this.accessToken = loaded.state.accessToken;
-        if (loaded.state.refreshToken) this.refreshTokenValue = loaded.state.refreshToken;
+      if (loaded) {
+        this.accessToken = loaded.accessToken;
+        if (loaded.refreshToken) this.refreshTokenValue = loaded.refreshToken;
       }
     }
   }
 
-  get rotatedTokens(): { accessToken: string; refreshToken: string } | null {
-    return this.tokenRotated
-      ? { accessToken: this.accessToken, refreshToken: this.refreshTokenValue }
-      : null;
+  bindAccount(accountId: string): void {
+    if (this.accountId === accountId) return;
+    this.accountId = accountId;
+    if (this.tokenRotated) this.saveTokens();
+  }
+
+  private saveTokens(): void {
+    if (!this.accountId) return;
+    const next: OAuthState = {
+      version: 1,
+      accountId: this.accountId,
+      configFingerprint: this.fingerprint,
+      accessToken: this.accessToken,
+      refreshToken: this.refreshTokenValue,
+      expiresAt: this.expiresAt,
+    };
+    savePrivateJSON(oauthPath(this.stateDirectory, this.accountId), next);
   }
 
   getAppBearerToken(): string {
@@ -160,9 +151,9 @@ export class XApiClient {
   private async doRefresh(signal?: AbortSignal): Promise<void> {
     if (this.accountId) {
       const loaded = loadOAuthState(this.stateDirectory, this.accountId, this.fingerprint);
-      if (loaded.state && loaded.state.accessToken !== this.accessToken) {
-        this.accessToken = loaded.state.accessToken;
-        if (loaded.state.refreshToken) this.refreshTokenValue = loaded.state.refreshToken;
+      if (loaded && loaded.accessToken !== this.accessToken) {
+        this.accessToken = loaded.accessToken;
+        if (loaded.refreshToken) this.refreshTokenValue = loaded.refreshToken;
         return;
       }
     }
@@ -211,20 +202,10 @@ export class XApiClient {
       this.refreshTokenValue = payload.refresh_token;
     }
     this.tokenRotated = true;
-    if (this.oauthFile && this.accountId) {
-      const next: OAuthState = {
-        version: 1,
-        accountId: this.accountId,
-        configFingerprint: this.fingerprint,
-        accessToken: this.accessToken,
-        refreshToken: this.refreshTokenValue,
-        expiresAt:
-          typeof payload.expires_in === "number" && payload.expires_in > 0
-            ? new Date(Date.now() + payload.expires_in * 1000).toISOString()
-            : undefined,
-      };
-      savePrivateJSON(this.oauthFile, next);
-    }
+    this.expiresAt = typeof payload.expires_in === "number" && payload.expires_in > 0
+      ? new Date(Date.now() + payload.expires_in * 1000).toISOString()
+      : undefined;
+    this.saveTokens();
   }
 
   async call<T = unknown>(method: string, route: string, body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -246,6 +227,7 @@ export class XApiClient {
     const bucket = (app ? "app " : "") + rateBucket(method, route);
     let refreshed = false;
     let rateAttempts = 0;
+    let readRetries = 0;
 
     while (true) {
       const waitUntil = this.retryAt.get(bucket) ?? 0;
@@ -279,6 +261,12 @@ export class XApiClient {
       } catch (error) {
         if (signal?.aborted) throw error;
         throw new XApiError("X_API_REQUEST_FAILED", "Failed to read X API response");
+      }
+
+      if (app && method === "GET" && [502, 503, 504].includes(resp.status) && readRetries < 2) {
+        await sleep(1000 * 2 ** readRetries, signal);
+        readRetries++;
+        continue;
       }
 
       if (resp.status === 401 && !refreshed && !app) {
