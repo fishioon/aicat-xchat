@@ -1,6 +1,6 @@
 import { createChat, type EntityTuple, type ServerChat, type SigningKeyEntry } from "@xdevplatform/chat-xdk-server";
 import { SAFE_EVENT_ID } from "./state";
-import { XApiError, type XApiClient } from "./x-api";
+import { XApiError, type PublicKeyItem, type XApiClient } from "./x-api";
 
 export class UnverifiedEventError extends Error {
   constructor(message = "X event verification failed") {
@@ -130,12 +130,11 @@ export class XChatCrypto {
   constructor(
     private readonly accountId: string,
     private readonly privateKeyB64: string,
-    private readonly signingKeyVersion: string,
     private readonly api: XApiClient,
   ) {}
 
-  async init(): Promise<void> {
-    if (this.chat) return;
+  async init(signal: AbortSignal): Promise<string> {
+    const records = await this.api.getPublicKeys(this.accountId, signal);
     let bytes: Uint8Array;
     try {
       const buf = Buffer.from(this.privateKeyB64.trim(), "base64");
@@ -146,11 +145,21 @@ export class XChatCrypto {
     }
     const chat = await createChat();
     try {
-      chat.importKeys({ keys: bytes, signingKeyVersion: this.signingKeyVersion });
-      chat.setIdentity({ userId: this.accountId, signingKeyVersion: this.signingKeyVersion });
+      chat.importKeys({ keys: bytes });
+      const probe = new TextEncoder().encode("XChat local key check");
+      const signature = chat.sign(probe);
+      const matches = records.filter((item) =>
+        chat.matchesRegisteredKey(item.public_key) && chat.verify(item.signing_public_key, signature, probe)
+      );
+      const signingKeyVersion = matches.length === 1 && matches[0].public_key_version;
+      if (!signingKeyVersion) throw Error("No unique registered key");
+      chat.setIdentity({ userId: this.accountId, signingKeyVersion });
+      this.cacheSigningKeys(this.accountId, records);
+      chat.setSigningKeys([...this.signingKeys.values()]);
       chat.setRejectUnverified(true);
       chat.setCacheKeys(true);
       this.chat = chat;
+      return signingKeyVersion;
     } catch (error) {
       chat.free();
       throw new XApiError(
@@ -174,6 +183,19 @@ export class XChatCrypto {
     return this.chat;
   }
 
+  private cacheSigningKeys(user: string, records: PublicKeyItem[]): void {
+    for (const item of records) {
+      this.signingKeys.set(`${user}:${item.public_key_version}`, {
+        userId: user,
+        publicKeyVersion: item.public_key_version,
+        publicKey: item.signing_public_key,
+        identityPublicKey: item.public_key,
+        identityPublicKeySignature: item.identity_public_key_signature,
+      });
+    }
+    this.keyTimes.set(user, Date.now());
+  }
+
   async ensureSigningKeys(users: string[], force: boolean, signal?: AbortSignal): Promise<void> {
     const chat = this.requireChat();
     const now = Date.now();
@@ -184,16 +206,7 @@ export class XChatCrypto {
       if (records.length === 0) {
         throw new XApiError("X_API_REQUEST_FAILED", `X account ${user} has no signing keys`);
       }
-      for (const item of records) {
-        this.signingKeys.set(`${user}:${item.public_key_version}`, {
-          userId: user,
-          publicKeyVersion: item.public_key_version,
-          publicKey: item.signing_public_key,
-          identityPublicKey: item.public_key,
-          identityPublicKeySignature: item.identity_public_key_signature,
-        });
-      }
-      this.keyTimes.set(user, Date.now());
+      this.cacheSigningKeys(user, records);
     }
     chat.setSigningKeys([...this.signingKeys.values()]);
   }

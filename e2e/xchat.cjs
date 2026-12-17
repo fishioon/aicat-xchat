@@ -166,6 +166,23 @@ async function createXFixture() {
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, "http://x-fixture");
+    if (url.pathname === "/mcp") {
+      if (req.method !== "POST") return res.writeHead(405).end();
+      let data = "";
+      req.on("data", chunk => data += chunk);
+      req.on("end", () => {
+        const { method, id, params } = JSON.parse(data);
+        if (id === undefined) return res.writeHead(202).end();
+        const reply = result => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        if (method === "initialize") return reply({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } });
+        if (method === "tools/list") return reply({ tools: [{ name: "identity", inputSchema: { type: "object" } }] });
+        if (method !== "tools/call" || params.name !== "identity") return res.writeHead(400).end();
+        const keys = ["Room", "Channel", "Scope", "Peer", "Peer-Profile", "Peer-Identity"];
+        state.identity = Object.fromEntries(keys.map(k => ["X-Aicat-" + k, req.headers["x-aicat-" + k.toLowerCase()]]));
+        reply({ content: [{ type: "text", text: "{}" }] });
+      });
+      return;
+    }
     state.requests.push({ method: req.method, path: url.pathname, at: Date.now() });
     if (url.pathname === "/2/activity/stream") {
       if (state.connectionLimit) {
@@ -263,14 +280,12 @@ async function createXFixture() {
 
       if ((url.pathname === `/2/users/${BOT}/public_keys` || url.pathname === `/2/users/${PEER}/public_keys`) && req.method === "GET") {
         return reply(200, {
-          data: [
-            {
-              public_key_version: "1",
-              public_key: vectors.identity_public_b64,
-              signing_public_key: vectors.signing_public_b64,
-              identity_public_key_signature: vectors.identity_public_key_signature_b64,
-            },
-          ],
+          data: (state.ambiguous ? ["2", "1"] : ["1"]).map(version => ({
+            public_key_version: version,
+            public_key: vectors.identity_public_b64,
+            signing_public_key: vectors.signing_public_b64,
+            identity_public_key_signature: vectors.identity_public_key_signature_b64,
+          })),
         });
       }
 
@@ -446,6 +461,7 @@ async function main() {
         gateway: { addr: "127.0.0.1:" + port },
         systemProxy: { enabled: false },
         extensions: { traffic: { enabled: false } },
+        mcp: { targets: [{ name: "fixture", enabled: true, url: apiUrl + "/mcp", tools: ["identity"], roomHeaders: true }] },
         messageExecution: { codexBinary: codex },
       }),
     );
@@ -461,21 +477,26 @@ async function main() {
     await openExtension();
     await page.locator("#native-channel-settings").waitFor();
     const settings = page.locator("#native-channel-settings");
-    assert.equal(await settings.locator("details #channel-accountId").count(), 1);
-    assert.equal(await settings.locator("#channel-accountId").getAttribute("required"), null);
+    assert.equal(await settings.locator("#channel-accountId,#channel-signingKeyVersion").count(), 0);
+    assert.equal(await settings.locator("input:visible").count(), 3);
+    assert.equal(await settings.locator("#channel-accessToken").getAttribute("placeholder"), "");
+    assert(await page.locator("#feature-xchat").isDisabled());
     await page.screenshot({ path: path.join(root, "settings-empty.png"), fullPage: true });
-    check("installed @aicat/xchat shows required credential fields and keeps prepared accountId in collapsed advanced settings");
+    check("installed @aicat/xchat only asks for the two tokens and private key");
 
     const historical = fixture.addMessage(PEER, "一小时前的历史消息", { age: 3600_000 });
     const badSig = fixture.addMessage(PEER, "篡改签名的消息", { corruptSignature: true, eventUuid: "event-bad-sig-1" });
 
     await settings.locator("#channel-appBearerToken").fill(APP_TOKEN);
     await settings.locator("#channel-accessToken").fill("wrong-access-token");
+    await settings.locator("details summary").click();
     await settings.locator("#channel-refreshToken").fill(INITIAL_REFRESH);
     await settings.locator("#channel-clientId").fill(CLIENT_ID);
     await settings.locator("#channel-clientSecret").fill("wrong-secret");
-    await settings.locator("#channel-privateKeyB64").fill(vectors.private_keys_concat_b64);
-    await settings.locator("#channel-signingKeyVersion").fill("1");
+    await settings.locator('input[type=file]').setInputFiles({
+      name: "keys.bin", mimeType: "application/octet-stream", buffer: Buffer.from(vectors.private_keys_concat_b64, "base64"),
+    });
+    await wait(async () => await settings.locator("#channel-privateKeyB64").inputValue() === vectors.private_keys_concat_b64, "key imported");
     await settings.locator("#channel-apiUrl").fill(apiUrl);
     await settings.locator("form > .acts button").click();
     const credentialFile = path.join(home, "credentials/xchat.json");
@@ -492,16 +513,24 @@ async function main() {
     check("channel open rejects invalid credentials and leaves channel disabled without accountId");
 
     await settings.locator("#channel-accessToken").fill(INITIAL_ACCESS);
+    if (!await settings.locator("#channel-clientSecret").isVisible()) await settings.locator("details summary").click();
     await settings.locator("#channel-clientSecret").fill(CLIENT_SECRET);
     await settings.locator("form > .acts button").click();
     await wait(() => JSON.parse(fs.readFileSync(credentialFile, "utf8")).values.accessToken === INITIAL_ACCESS, "token updated");
 
     const { state } = fixture;
+    state.ambiguous = true;
+    await assert.rejects(rpc("SetExtensionEnabled", ["xchat", true]), /唯一密钥版本/);
+    assert.equal(state.subscriptions.length, 0);
+    assert.equal((await rpc("ReadExtensionConfig", ["xchat"])).settings.signingKeyVersion, undefined);
+    state.ambiguous = false;
+    check("ambiguous key versions do not bind an account or create subscriptions");
     state.validAccessToken = "expired-at-first-enable";
     state.requests.length = 0;
     await page.locator("#feature-xchat").click();
     await wait(async () => (await channel()).phase === "connected", "connected");
     assert.equal((await rpc("ReadExtensionConfig", ["xchat"])).settings.accountId, BOT);
+    assert.equal((await rpc("ReadExtensionConfig", ["xchat"])).settings.signingKeyVersion, "1");
     assert.equal(fixture.state.subscriptions.length, 2);
     check("enabling opens the channel, fills accountId=2222, creates chat.received & chat.sent subscriptions, and connects Activity Stream");
 
@@ -540,10 +569,8 @@ async function main() {
       "MCP messages_send result",
     );
     assert(mcpCall.ok && mcpCall.result.status === "sent" && mcpCall.result.result.confirmation === "x_api");
-    const thread = codexTrace().find(row => row.method === "thread/start");
-    const identityHeaders = Object.fromEntries(Object.entries(thread.params.config)
-      .filter(([key]) => key.startsWith("mcp_servers.aicat.http_headers."))
-      .map(([key, value]) => [key.slice("mcp_servers.aicat.http_headers.".length), value]));
+    const identityHeaders = state.identity;
+    assert.equal(identityHeaders["X-Aicat-Room"], direct.id);
     assert.equal(identityHeaders["X-Aicat-Peer"], PEER);
     assert.notEqual(identityHeaders["X-Aicat-Peer"], ROOM);
     assert.deepEqual(JSON.parse(Buffer.from(identityHeaders["X-Aicat-Peer-Profile"], "base64url")), {
@@ -595,7 +622,9 @@ async function main() {
     await start();
     await wait(async () => (await channel()).phase === "connected" && state.streamClients.size === 1, "restart after OAuth rotation");
     await openExtension();
-    await page.locator("#xchat-status").filter({ hasText: "已连接" }).waitFor();
+    await page.locator(".xd-state-text").filter({ hasText: "已连接" }).waitFor();
+    await page.locator("#xchat-status").filter({ hasText: BOT }).waitFor();
+    assert.equal(await page.locator("#native-channel-settings").count(), 0);
     await page.screenshot({ path: path.join(root, "oauth-restart.png") });
     report.oauthRestartRequests = state.requests.slice();
     assert.equal(state.refreshCount, 3);
@@ -617,7 +646,7 @@ async function main() {
     await wait(async () => (await channel()).pid, "channel bound");
     assert.equal((await channel()).phase, "connecting");
     const status = page.locator("#xchat-status");
-    await status.filter({ hasText: "正在连接" }).waitFor();
+    await page.locator(".xd-state-text").filter({ hasText: "正在连接" }).waitFor();
     await page.screenshot({ path: path.join(root, "stream-pending.png") });
     assert.deepEqual(state.requests.map(r => r.path), [
       "/2/users/me", "/2/users/" + BOT + "/public_keys",
@@ -644,7 +673,9 @@ async function main() {
     await wait(async () => (await channel()).error === "X_STREAM_RATE_LIMITED", "cooldown survives restart");
     await wait(async () => (await channel()).phase === "connected", "reconnected after restart");
     await openExtension();
-    await page.locator("#xchat-status").filter({ hasText: "已连接" }).waitFor();
+    await page.locator(".xd-state-text").filter({ hasText: "已连接" }).waitFor();
+    await page.locator("#xchat-status").filter({ hasText: BOT }).waitFor();
+    assert.equal(await page.locator("#native-channel-settings").count(), 0);
     await page.screenshot({ path: path.join(root, "stream-restored.png") });
     const streams = state.requests.filter(r => r.path === "/2/activity/stream");
     assert.equal(streams.length, 2);
@@ -660,9 +691,9 @@ async function main() {
     fixture.addMessage(PEER, "更新身份资料");
     await wait(() => fixture.state.sends.length === 4, "reply after profile refresh");
     const resumed = codexTrace().filter(row => row.method === "thread/resume").at(-1);
-    const resumedProfile = resumed.params.config["mcp_servers.aicat.http_headers.X-Aicat-Peer-Profile"];
+    const resumedProfile = state.identity["X-Aicat-Peer-Profile"];
     assert.equal(JSON.parse(Buffer.from(resumedProfile, "base64url")).name, "Alice Updated");
-    assert.equal(resumed.params.config["mcp_servers.aicat.http_headers.X-Aicat-Peer"], PEER);
+    assert.equal(state.identity["X-Aicat-Peer"], PEER);
     check("resumed Room refreshes sender profile while preserving stable account identity");
     await pause(1200);
     await rpc("SetExtensionEnabled", ["xchat", false]);
@@ -678,7 +709,7 @@ async function main() {
     await wait(() => fixture.state.sends.length === 5, "reply with refreshed live-thread headers");
     const updated = codexTrace().filter(row => row.method === "thread/resume").at(-1);
     assert.equal(updated.params.threadId, resumed.params.threadId);
-    assert.equal(JSON.parse(Buffer.from(updated.params.config["mcp_servers.aicat.http_headers.X-Aicat-Peer-Profile"], "base64url")).name, "Alice Current");
+    assert.equal(JSON.parse(Buffer.from(state.identity["X-Aicat-Peer-Profile"], "base64url")).name, "Alice Current");
     assert(codexTrace().some(row => row.method === "thread/unsubscribe" && row.params.threadId === resumed.params.threadId));
     check("loaded Codex thread reapplies changed profile headers without changing sender or thread");
 

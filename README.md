@@ -17,14 +17,12 @@
 - **App Bearer Token**：开发者 App 的 App-only Bearer Token（用于 Activity Stream 与订阅查询）。
 - **OAuth Access Token**：用户 OAuth 2.0 Access Token（需包含 XChat 收发/公钥权限、`dm.read` 与 `offline.access`）。
 - **OAuth Refresh Token / Client ID / Client Secret**：可选，用于 401 自动刷新用户令牌。
-- **XChat 私钥 (Base64)**：官方 SDK `exportKeys` 导出的私钥 Base64。
-- **签名密钥版本**：对应账号已注册的 `public_key_version`。
+- **XChat 私钥 (Base64)**：粘贴官方 SDK `exportKeys` 导出的私钥 Base64，或直接导入原始二进制文件。启用时，插件用身份公钥和签名公钥匹配唯一的签名密钥版本。
 - **X API 地址**：留空默认 `https://api.x.com`。
-- **X 账号 ID**：由渠道启动时调用 `/2/users/me` 自动校验并回填。
 
 ## 连接与重试
 
-首次启用和重启时，即使 OAuth 令牌已过期，插件也只向宿主回填 `accountId`。轮换的令牌由插件按账号和原始凭据指纹保存。重启时复用已保存的令牌，避免重新绑定引起重复建连。
+首次启用和重启时，即使 OAuth 令牌已过期，插件也只向宿主回填账号 ID 和匹配的签名密钥版本。轮换的令牌由插件按账号和原始凭据指纹保存。重启时复用已保存的令牌，避免重新绑定引起重复建连。
 
 配套更新 aicat 宿主和 XChat 插件后，消息流接通才会显示“已连接”。正常重启会校验账号、公钥和订阅，然后打开一条消息流。订阅查询收到 HTTP 502、503 或 504 时，插件会在 1 秒、2 秒后分别重试这次查询，最多重试两次。
 

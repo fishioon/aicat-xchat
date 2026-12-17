@@ -7,7 +7,6 @@ export type XConfig = {
   clientId?: string;
   clientSecret?: string;
   privateKeyB64: string;
-  signingKeyVersion: string;
   apiUrl?: string;
   accountId?: string;
 };

@@ -25,18 +25,30 @@
         "key": "appBearerToken",
         "label": "App Bearer Token",
         "type": "secret",
-        "required": true
+        "required": true,
+        "hint": {
+          "zh-Hans": "开发者应用的 App-only Bearer Token，用于接收私信事件。",
+          "en": "The app-only bearer token from your developer app receives DM events."
+        }
       },
       {
         "key": "accessToken",
         "label": "OAuth Access Token",
         "type": "secret",
-        "required": true
+        "required": true,
+        "hint": {
+          "zh-Hans": "用户授权的 OAuth 2.0 令牌，需有私信和 XChat 公钥权限。",
+          "en": "Use the user's OAuth 2.0 token with DM and XChat public key permissions."
+        }
       },
       {
         "key": "refreshToken",
         "label": "OAuth Refresh Token",
-        "type": "secret"
+        "type": "secret",
+        "hint": {
+          "zh-Hans": "自动刷新需同时填写 Refresh Token 和 Client ID。仅机密客户端需要 Client Secret。",
+          "en": "For automatic renewal, enter both the refresh token and client ID. Only confidential clients need a client secret."
+        }
       },
       {
         "key": "clientId",
@@ -52,18 +64,25 @@
         "key": "privateKeyB64",
         "label": "XChat 私钥 (Base64)",
         "type": "secret",
-        "required": true
+        "required": true,
+        "input": "base64",
+        "hint": {
+          "zh-Hans": "粘贴 XChat SDK 导出私钥的 Base64，或导入 exportKeys 返回的原始文件。",
+          "en": "Paste the Base64 private key or import the raw bytes returned by the XChat SDK's exportKeys."
+        }
       },
       {
         "key": "signingKeyVersion",
         "label": "签名密钥版本",
         "type": "string",
-        "required": true
+        "required": true,
+        "prepared": true
       },
       {
         "key": "apiUrl",
         "label": "X API 地址",
-        "type": "string"
+        "type": "string",
+        "placeholder": "https://api.x.com"
       },
       {
         "key": "accountId",
@@ -85,8 +104,9 @@
         "X_STREAM_DISCONNECTED": "X Activity Stream 连接断开，正在退避重连。",
         "X_API_RATE_LIMITED": "X API 触发限流，已按服务端冷却时间等待。",
         "X_API_REQUEST_FAILED": "X API 请求失败，稍后自动重试。",
-        "X_CRYPTO_INIT_FAILED": "XChat 私钥或签名密钥版本无效，请检查配置。",
-        "X_INVALID_SAVED_STATE": "本地游标或状态文件损坏，已暂停读取。"
+        "X_CRYPTO_INIT_FAILED": "私钥无法匹配此账号的唯一密钥版本，请从已授权的 XChat 设备重新导出。",
+        "X_INVALID_SAVED_STATE": "本地游标或状态文件损坏，已暂停读取。",
+        "SETUP": "使用同一个 X 应用和账号的凭据。启用时会自动识别账号并匹配签名密钥版本。"
       },
       "en": {
         "X_CONFIG_INVALID": "X channel configuration is incomplete or invalid.",
@@ -99,8 +119,9 @@
         "X_STREAM_DISCONNECTED": "X Activity Stream disconnected. Reconnecting with backoff.",
         "X_API_RATE_LIMITED": "X API rate-limited. Waiting for cooldown.",
         "X_API_REQUEST_FAILED": "X API request failed. Retrying shortly.",
-        "X_CRYPTO_INIT_FAILED": "Invalid XChat private key or signing key version.",
-        "X_INVALID_SAVED_STATE": "Saved cursor or state is invalid. Reading is paused."
+        "X_CRYPTO_INIT_FAILED": "The private key did not match a unique key version for this account. Export it again from an authorized XChat device.",
+        "X_INVALID_SAVED_STATE": "Saved cursor or state is invalid. Reading is paused.",
+        "SETUP": "Use credentials for the same X app and account. The plugin identifies your account and matches the signing key version when enabled."
       }
     }
   },

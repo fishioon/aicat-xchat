@@ -24,12 +24,12 @@ type API = {
 };
 
 const errorMessages: Record<string, string> = {
-  X_CONFIG_INVALID: "请先填写并保存 App Bearer Token、OAuth Access Token、XChat 私钥和签名密钥版本",
+  X_CONFIG_INVALID: "请先填写并保存 App Bearer Token、OAuth Access Token 和 XChat 私钥",
   X_AUTH_EXPIRED: "X 授权已过期，请检查 OAuth Token 或配置刷新凭据",
   X_TOKEN_REFRESH_FAILED: "X 令牌刷新失败，请检查 Client ID、Client Secret 和 Refresh Token",
   X_SUBSCRIPTION_FAILED: "无法检查或创建 X Activity Stream 私信订阅，请检查 dm.read 权限与额度",
   X_STREAM_UNAUTHORIZED: "App Bearer Token 无效或无权访问 Activity Stream",
-  X_CRYPTO_INIT_FAILED: "XChat 私钥或签名密钥版本无效，请检查 Base64 编码与版本号",
+  X_CRYPTO_INIT_FAILED: "私钥无法匹配此账号的唯一密钥版本，请从已授权的 XChat 设备重新导出。",
 };
 
 type Presented = { signature: string; checked: number };
@@ -231,7 +231,7 @@ export function createChannel(api: API) {
   return {
     async open() {
       try {
-        if (!config.appBearerToken?.trim() || !config.accessToken?.trim() || !config.privateKeyB64?.trim() || !config.signingKeyVersion?.trim()) {
+        if (!config.appBearerToken?.trim() || !config.accessToken?.trim() || !config.privateKeyB64?.trim()) {
           throw new XApiError("X_CONFIG_INVALID");
         }
         const opening = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
@@ -240,9 +240,8 @@ export function createChannel(api: API) {
         if (!api.userInitiated && me.id !== accountId) throw new XApiError("X_ACCOUNT_CHANGED");
         accountId = me.id;
         client.bindAccount(accountId);
-        crypto = new XChatCrypto(accountId, config.privateKeyB64.trim(), config.signingKeyVersion.trim(), client);
-        await crypto.init();
-        await crypto.ensureSigningKeys([accountId], true, opening);
+        crypto = new XChatCrypto(accountId, config.privateKeyB64.trim(), client);
+        const signingKeyVersion = await crypto.init(opening);
         await client.ensureSubscriptions(accountId, opening);
 
         fs.mkdirSync(api.stateDirectory, { recursive: true, mode: 0o700 });
@@ -254,7 +253,7 @@ export function createChannel(api: API) {
         stopped = loadedStopped.stopped;
         api.status("connecting");
         running = loop();
-        return { values: { accountId } };
+        return { values: { accountId, signingKeyVersion } };
       } catch (error) {
         if (error instanceof XApiError) throw Error(errorMessages[error.code] ?? error.message);
         throw error;

@@ -17,18 +17,29 @@ function mcpURL() {
   throw Error("missing aicat MCP URL");
 }
 
-async function tool(name, args, token = process.env.AICAT_MCP_TOKEN) {
+async function tool(thread, name, args, token) {
   trace({ kind: "mcp_call", name, arguments: args });
   let status = 0;
   let payload = null;
   try {
+    const prefix = "mcp_servers.aicat.http_headers.";
+    const headers = {
+      ...Object.fromEntries(Object.entries(threads.get(thread).config)
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([key, value]) => [key.slice(prefix.length), value])),
+      ...(token ? { Authorization: "Bearer " + token } : {}),
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    };
+    const init = await fetch(mcpURL(), {
+      method: "POST", headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++mcpID, method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "xchat-e2e", version: "1" } } }),
+    });
+    await init.text();
     const response = await fetch(mcpURL(), {
       method: "POST",
-      headers: {
-        Authorization: "Bearer " + token,
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-      },
+      headers: { ...headers, "Mcp-Session-Id": init.headers.get("mcp-session-id") },
       body: JSON.stringify({ jsonrpc: "2.0", id: ++mcpID, method: "tools/call", params: { name, arguments: args } }),
     });
     status = response.status;
@@ -63,14 +74,15 @@ async function processTurn(thread) {
   const message = turn.messages.at(-1);
   const content = message.text.content;
   if (content === "forged-target") {
-    await tool("messages_send", { target_room_id: "not-a-room", text: "forged" });
+    await tool(thread, "messages_send", { target_room_id: "not-a-room", text: "forged" });
     return finish(thread);
   }
   if (content === "auth-error") {
-    await tool("messages_send", { target_room_id: turn.room, text: "自动回复 " + content }, "wrong-token");
+    await tool(thread, "messages_send", { target_room_id: turn.room, text: "自动回复 " + content }, "wrong-token");
     return finish(thread);
   }
-  await tool("messages_send", { target_room_id: turn.room, text: "自动回复 " + content });
+  await tool(thread, "fixture_identity", {});
+  await tool(thread, "messages_send", { target_room_id: turn.room, text: "自动回复 " + content });
   finish(thread);
 }
 
