@@ -461,7 +461,7 @@ async function main() {
         gateway: { addr: "127.0.0.1:" + port },
         systemProxy: { enabled: false },
         extensions: { traffic: { enabled: false } },
-        mcp: { targets: [{ name: "fixture", enabled: true, url: apiUrl + "/mcp", tools: ["identity"], roomHeaders: true }] },
+        mcp: { targets: [{ name: "fixture", enabled: true, url: apiUrl + "/mcp", tools: ["identity"] }] },
         messageExecution: { codexBinary: codex },
       }),
     );

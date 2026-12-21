@@ -260,21 +260,20 @@ export function createChannel(api: API) {
       }
     },
 
-    async send(event: any) {
-      const data = event?.data;
-      if (event?.type !== "org.aicat.message.send.requested.v1" || typeof data?.roomid !== "string" || !data.roomid) {
+    async send(req: any) {
+      if (typeof req?.roomid !== "string" || !req.roomid) {
         throw new Error("INVALID_SEND_REQUEST");
       }
-      if (data.msgtype !== "text" || typeof data.text?.content !== "string" || !data.text.content.trim()) {
+      if (req.msgtype !== "text" || typeof req.text?.content !== "string" || !req.text.content.trim()) {
         throw new Error("X replies currently support non-empty text only");
       }
-      const room = canonicalRoom(data.roomid);
+      const room = canonicalRoom(req.roomid);
       const peer = peerOf(room, accountId);
       if (!peer) throw new Error("X supports one-to-one conversation IDs only");
       if (stopped[room]) throw new Error("X automatic replies are stopped for this conversation");
 
       const messageId = await withCryptoLock(async () => {
-        const encrypted = await crypto.encryptTextMessage(room, peer, data.text.content, signal);
+        const encrypted = await crypto.encryptTextMessage(room, peer, req.text.content, signal);
         await client.sendMessage(room, encrypted, signal);
         return encrypted.message_id;
       });
