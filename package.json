@@ -15,6 +15,13 @@
     "entry": "index.ts",
     "fields": [
       {
+        "key": "username",
+        "label": "逻辑账号 (Username)",
+        "type": "string",
+        "required": true,
+        "placeholder": "alice"
+      },
+      {
         "key": "appBearerToken",
         "label": "App Bearer Token",
         "type": "secret",

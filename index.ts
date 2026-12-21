@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -91,15 +91,23 @@ function loadQueue(dir: string, id: string): QueueState {
   return { nextSeq: 1, items: [] };
 }
 
+const sessions = new Map<string, { token: Buffer; accountId: string }>();
+
 function pushMessage(message: Record<string, unknown>) {
   const seq = queueState.nextSeq++;
   queueState.items.push({ seq, message });
-  if (queueState.items.length > 500) {
-    queueState.items = queueState.items.slice(queueState.items.length - 500);
-  }
   savePrivateJSON(queueFile, queueState);
   for (const wake of waiters) wake();
   waiters.clear();
+}
+
+function acknowledgeCursor(acked: number) {
+  if (acked <= 0 || queueState.items.length === 0) return;
+  const remaining = queueState.items.filter((item) => item.seq > acked);
+  if (remaining.length !== queueState.items.length) {
+    queueState.items = remaining;
+    savePrivateJSON(queueFile, queueState);
+  }
 }
 
 function waitForMessages(reqSignal: AbortSignal, ms: number): Promise<void> {
@@ -280,46 +288,64 @@ async function connect(rawCfg: Partial<XConfig>) {
   running = loop();
 }
 
-function checkAccountHeader(request: Request) {
+function checkSessionAuth(request: Request) {
   if (!client || !accountId) throw new XApiError("X_CONFIG_INVALID");
-  const expected = decodeURIComponent(request.headers.get("X-Aicat-Account") ?? "");
-  if (expected && expected !== accountId) throw new XApiError("X_ACCOUNT_CHANGED");
+  const auth = request.headers.get("authorization") ?? "";
+  if (!auth.startsWith("Bearer ")) throw Error("SERVICE_UNAUTHORIZED");
+  const raw = Buffer.from(auth.slice(7));
+  let matchedAccount: string | null = null;
+  for (const sess of sessions.values()) {
+    if (raw.length === sess.token.length && timingSafeEqual(raw, sess.token)) {
+      matchedAccount = sess.accountId;
+      break;
+    }
+  }
+  if (!matchedAccount) throw Error("SERVICE_UNAUTHORIZED");
+  if (matchedAccount !== accountId) throw new XApiError("X_ACCOUNT_CHANGED");
 }
 
 async function api(request: Request, url: URL) {
-  if (expectedAuth) {
-    const auth = Buffer.from(request.headers.get("authorization") ?? "");
-    if (auth.length !== expectedAuth.length || !timingSafeEqual(auth, expectedAuth)) {
-      return fail("SERVICE_UNAUTHORIZED", 401);
-    }
-  }
   const route = url.pathname.slice(4);
 
   if (request.method === "POST" && route === "connect") {
+    if (expectedAuth) {
+      const auth = Buffer.from(request.headers.get("authorization") ?? "");
+      if (auth.length !== expectedAuth.length || !timingSafeEqual(auth, expectedAuth)) {
+        return fail("SERVICE_UNAUTHORIZED", 401);
+      }
+    }
+    let username = "";
     let cfg: Partial<XConfig> = {};
     try {
       const text = await request.text();
       if (text.trim()) {
-        const parsed = JSON.parse(text) as { config?: XConfig };
+        const parsed = JSON.parse(text) as { username?: string; config?: XConfig };
+        if (typeof parsed.username === "string") username = parsed.username.trim();
         if (parsed.config && typeof parsed.config === "object") cfg = parsed.config;
       }
     } catch {
       return fail("INVALID_REQUEST", 400);
     }
+    if (!username) return fail("INVALID_REQUEST", 400);
     await connect(cfg);
+    const sessionToken = randomBytes(24).toString("hex");
+    sessions.set(username, { token: Buffer.from(sessionToken), accountId });
     return json({
-      id: "xchat",
+      channel_id: "xchat",
+      username,
       name: "XChat",
+      token: sessionToken,
       capabilities: ["rooms", "send"],
       me: { id: accountId },
     });
   }
 
   if (request.method === "GET" && route === "messages") {
-    checkAccountHeader(request);
+    checkSessionAuth(request);
     const rawCursor = url.searchParams.get("cursor") ?? "";
     const after = rawCursor ? Number(rawCursor) : 0;
     if (!Number.isInteger(after) || after < 0) return fail("INVALID_REQUEST", 400);
+    acknowledgeCursor(after);
 
     const pick = () => queueState.items.filter((item) => item.seq > after);
     let batch = pick();
@@ -337,7 +363,7 @@ async function api(request: Request, url: URL) {
   }
 
   if (request.method === "GET" && route === "room") {
-    checkAccountHeader(request);
+    checkSessionAuth(request);
     const roomid = url.searchParams.get("roomid") ?? "";
     if (!roomid || !client) return fail("INVALID_REQUEST", 400);
     const peer = peerOf(canonicalRoom(roomid), accountId);
@@ -358,7 +384,7 @@ async function api(request: Request, url: URL) {
   }
 
   if (request.method === "POST" && route === "messages") {
-    checkAccountHeader(request);
+    checkSessionAuth(request);
     const req = (await request.json()) as {
       request_id?: string;
       roomid?: string;
@@ -405,6 +431,7 @@ const server = Bun.serve({
     try {
       return await api(request, url);
     } catch (error) {
+      if (error instanceof Error && error.message === "SERVICE_UNAUTHORIZED") return fail("SERVICE_UNAUTHORIZED", 401);
       if (error instanceof XApiError) {
         if (error.code === "X_ACCOUNT_CHANGED") return fail(errorMessages[error.code] ?? error.message, 409);
         if (error.code === "X_CONFIG_INVALID") return fail(errorMessages[error.code] ?? error.message, 400);
