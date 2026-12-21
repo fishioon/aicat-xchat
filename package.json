@@ -10,16 +10,9 @@
     "state.ts"
   ],
   "aicat": {
-    "api": 3,
+    "api": 4,
     "id": "xchat",
     "entry": "index.ts",
-    "identityFields": [
-      "accountId"
-    ],
-    "selfField": "accountId",
-    "capabilities": {
-      "send": true
-    },
     "fields": [
       {
         "key": "appBearerToken",
@@ -72,24 +65,10 @@
         }
       },
       {
-        "key": "signingKeyVersion",
-        "label": "签名密钥版本",
-        "type": "string",
-        "required": true,
-        "prepared": true
-      },
-      {
         "key": "apiUrl",
         "label": "X API 地址",
         "type": "string",
         "placeholder": "https://api.x.com"
-      },
-      {
-        "key": "accountId",
-        "label": "X 账号 ID",
-        "type": "string",
-        "required": true,
-        "prepared": true
       }
     ],
     "statusMessages": {

@@ -1,4 +1,7 @@
+import { timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { runActivityStream, type ActivityEnvelope } from "./activity-stream";
 import { canonicalRoom, peerOf, UnverifiedEventError, XChatCrypto } from "./crypto";
 import {
@@ -9,19 +12,18 @@ import {
   savePrivateJSON,
   writeQuarantine,
   type CursorState,
-  type StreamLimit,
 } from "./state";
 import { sleep, XApiClient, XApiError, type XConfig } from "./x-api";
 
-type API = {
-  stateDirectory: string;
-  configuration: XConfig;
-  userInitiated: boolean;
-  signal: AbortSignal;
-  updateRoom(presentation: Record<string, unknown>): Promise<unknown>;
-  publish(messages: Record<string, unknown>[]): Promise<unknown>;
-  status(phase: string, error?: string, rateLimit?: StreamLimit): void;
-};
+const stateDir = process.env.AICAT_STATE_DIR || path.join(os.tmpdir(), "aicat-xchat");
+const token = process.env.AICAT_TOKEN || "";
+const portFile = process.env.AICAT_PORT_FILE || "";
+const expectedAuth = token ? Buffer.from("Bearer " + token) : null;
+const longPollMs = 30000;
+
+const json = (value: unknown, status = 200) =>
+  Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
+const fail = (error: string, status = 400) => json({ error }, status);
 
 const errorMessages: Record<string, string> = {
   X_CONFIG_INVALID: "请先填写并保存 App Bearer Token、OAuth Access Token 和 XChat 私钥",
@@ -32,9 +34,6 @@ const errorMessages: Record<string, string> = {
   X_CRYPTO_INIT_FAILED: "私钥无法匹配此账号的唯一密钥版本，请从已授权的 XChat 设备重新导出。",
 };
 
-type Presented = { signature: string; checked: number };
-
-const PRESENTATION_REFRESH_MS = 5 * 60 * 1000;
 const STOP_COMMANDS = new Set(["STOP", "停止"]);
 const START_COMMANDS = new Set(["START", "恢复"]);
 
@@ -47,245 +46,388 @@ const httpsUrl = (value: unknown) => {
   return trimmed.startsWith("https://") && trimmed.length <= 2048 ? trimmed : "";
 };
 
-export function createChannel(api: API) {
-  const config = api.configuration;
-  let accountId = (config.accountId ?? "").trim();
-  const controller = new AbortController();
-  const signal = AbortSignal.any([api.signal, controller.signal]);
-  const presented = new Map<string, Presented>();
+type QueuedItem = { seq: number; message: Record<string, unknown> };
+type QueueState = { nextSeq: number; items: QueuedItem[] };
 
-  let cursorFile = "";
-  let cursor: CursorState;
-  let stoppedFile = "";
-  let stopped: Record<string, boolean> = {};
-  let client: XApiClient;
-  let crypto: XChatCrypto;
-  let running: Promise<void> = Promise.resolve();
-  let cryptoQueue: Promise<void> = Promise.resolve();
+const controller = new AbortController();
+const signal = controller.signal;
 
-  function withCryptoLock<T>(fn: () => Promise<T>): Promise<T> {
-    const next = cryptoQueue.then(fn, fn);
-    cryptoQueue = next.then(() => {}, () => {});
-    return next;
+let accountId = "";
+let configSignature = "";
+let cursorFile = "";
+let cursor: CursorState;
+let stoppedFile = "";
+let stopped: Record<string, boolean> = {};
+let queueFile = "";
+let queueState: QueueState = { nextSeq: 1, items: [] };
+let client: XApiClient | undefined;
+let crypto: XChatCrypto | undefined;
+let running: Promise<void> = Promise.resolve();
+let cryptoQueue: Promise<void> = Promise.resolve();
+const waiters = new Set<() => void>();
+const recentRequests = new Map<string, { ts: number; msgid?: string }>();
+
+function withCryptoLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = cryptoQueue.then(fn, fn);
+  cryptoQueue = next.then(() => {}, () => {});
+  return next;
+}
+
+function saveCursor(next: CursorState) {
+  savePrivateJSON(cursorFile, next);
+  cursor = next;
+}
+
+function loadQueue(dir: string, id: string): QueueState {
+  queueFile = path.join(dir, `queue-${id}.json`);
+  try {
+    if (fs.existsSync(queueFile)) {
+      const parsed = JSON.parse(fs.readFileSync(queueFile, "utf8")) as QueueState;
+      if (typeof parsed.nextSeq === "number" && Array.isArray(parsed.items)) {
+        return parsed;
+      }
+    }
+  } catch {}
+  return { nextSeq: 1, items: [] };
+}
+
+function pushMessage(message: Record<string, unknown>) {
+  const seq = queueState.nextSeq++;
+  queueState.items.push({ seq, message });
+  if (queueState.items.length > 500) {
+    queueState.items = queueState.items.slice(queueState.items.length - 500);
+  }
+  savePrivateJSON(queueFile, queueState);
+  for (const wake of waiters) wake();
+  waiters.clear();
+}
+
+function waitForMessages(reqSignal: AbortSignal, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      waiters.delete(done);
+      reqSignal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    waiters.add(done);
+    reqSignal.addEventListener("abort", done, { once: true });
+  });
+}
+
+async function handleEnvelope(envelope: ActivityEnvelope) {
+  if (!crypto || !client) return;
+  const eventUuid = typeof envelope.event_uuid === "string" ? envelope.event_uuid : "";
+  if (!SAFE_EVENT_ID.test(eventUuid)) return;
+  if (cursor.events.includes(eventUuid)) return;
+
+  const eventType = envelope.event_type;
+  if (
+    (eventType !== "chat.received" && eventType !== "chat.sent") ||
+    envelope.filter?.user_id !== accountId ||
+    !envelope.payload?.conversation_id ||
+    !envelope.payload?.encoded_event
+  ) {
+    saveCursor({ ...cursor, events: remember(cursor.events, eventUuid) });
+    return;
   }
 
-  function saveCursor(next: CursorState) {
-    savePrivateJSON(cursorFile, next);
-    cursor = next;
+  const room = canonicalRoom(envelope.payload.conversation_id);
+  const peer = peerOf(room, accountId);
+  if (!peer) {
+    saveCursor({ ...cursor, events: remember(cursor.events, eventUuid) });
+    return;
   }
 
-  async function present(room: string, peer: string) {
-    const known = presented.get(room);
-    if (known && Date.now() - known.checked < PRESENTATION_REFRESH_MS) return;
-    const profile = await client.getUserProfile(peer, signal);
+  let decrypted;
+  try {
+    decrypted = await withCryptoLock(() =>
+      crypto!.decryptMessageEvent(
+        room,
+        peer,
+        envelope.payload!.encoded_event!,
+        envelope.payload!.conversation_key_change_event || undefined,
+        signal,
+      ),
+    );
+  } catch (error) {
+    if (error instanceof UnverifiedEventError) {
+      writeQuarantine(stateDir, room, eventUuid);
+      saveCursor({ ...cursor, events: remember(cursor.events, eventUuid) });
+      return;
+    }
+    throw error;
+  }
+
+  if (!decrypted) {
+    saveCursor({ ...cursor, events: remember(cursor.events, eventUuid) });
+    return;
+  }
+
+  if (cursor.messages.includes(decrypted.id)) {
+    saveCursor({ ...cursor, events: remember(cursor.events, eventUuid) });
+    return;
+  }
+
+  if (decrypted.senderId === peer) {
+    const command = decrypted.text.trim().toUpperCase();
+    if (STOP_COMMANDS.has(command) || START_COMMANDS.has(command)) {
+      if (STOP_COMMANDS.has(command)) stopped[room] = true;
+      else delete stopped[room];
+      savePrivateJSON(stoppedFile, stopped);
+      saveCursor({
+        ...cursor,
+        events: remember(cursor.events, eventUuid),
+        messages: remember(cursor.messages, decrypted.id),
+      });
+      return;
+    }
+    if (stopped[room]) {
+      saveCursor({
+        ...cursor,
+        events: remember(cursor.events, eventUuid),
+        messages: remember(cursor.messages, decrypted.id),
+      });
+      return;
+    }
+  }
+
+  const record: Record<string, unknown> = {
+    msgid: `x:${decrypted.id}`,
+    from: decrypted.senderId,
+    tolist: [],
+    roomid: room,
+    msgtime: decrypted.createdAtMsec,
+    msgtype: decrypted.link ? "link" : "text",
+    room_type: "direct",
+  };
+  if (decrypted.link) {
+    record.link = decrypted.link;
+  } else {
+    record.text = { content: decrypted.text };
+  }
+  if (decrypted.replyTo) record.reply_to = decrypted.replyTo;
+  if (decrypted.summary) record.summary = decrypted.summary;
+  if (decrypted.senderId === accountId) record.self = true;
+
+  pushMessage(record);
+  saveCursor({
+    ...cursor,
+    events: remember(cursor.events, eventUuid),
+    messages: remember(cursor.messages, decrypted.id),
+  });
+}
+
+async function loop() {
+  while (!signal.aborted && client) {
+    try {
+      await runActivityStream({
+        stateDirectory: stateDir,
+        apiUrl: client.apiUrl,
+        appBearerToken: client.getAppBearerToken(),
+        signal,
+        onConnected: () => {},
+        onEvent: handleEnvelope,
+        onError: () => {},
+      });
+    } catch (error) {
+      if (signal.aborted) return;
+      const code = error instanceof XApiError ? error.code : "X_API_REQUEST_FAILED";
+      const delay =
+        code === "X_ACCOUNT_CHANGED" || code === "X_AUTH_EXPIRED" || code === "X_TOKEN_REFRESH_FAILED" || code === "X_CRYPTO_INIT_FAILED"
+          ? 30_000
+          : 5_000;
+      try {
+        await sleep(delay, signal);
+      } catch {
+        return;
+      }
+    }
+  }
+}
+
+async function connect(rawCfg: Partial<XConfig>) {
+  if (!rawCfg.appBearerToken?.trim() || !rawCfg.accessToken?.trim() || !rawCfg.privateKeyB64?.trim()) {
+    throw new XApiError("X_CONFIG_INVALID");
+  }
+  const cfg = rawCfg as XConfig;
+  const sig = JSON.stringify(cfg);
+  if (client && accountId && sig === configSignature) {
+    return;
+  }
+  const opening = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+  const nextClient = new XApiClient(cfg, stateDir);
+  const me = await nextClient.getMe(opening);
+  accountId = me.id;
+  nextClient.bindAccount(accountId);
+  const nextCrypto = new XChatCrypto(accountId, cfg.privateKeyB64.trim(), nextClient);
+  await nextCrypto.init(opening);
+  await nextClient.ensureSubscriptions(accountId, opening);
+
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const loadedCursor = loadCursor(stateDir, accountId);
+  cursorFile = loadedCursor.file;
+  cursor = loadedCursor.state;
+  const loadedStopped = loadStopped(stateDir, accountId);
+  stoppedFile = loadedStopped.file;
+  stopped = loadedStopped.stopped;
+  queueState = loadQueue(stateDir, accountId);
+
+  client = nextClient;
+  crypto = nextCrypto;
+  configSignature = sig;
+  running = loop();
+}
+
+function checkAccountHeader(request: Request) {
+  if (!client || !accountId) throw new XApiError("X_CONFIG_INVALID");
+  const expected = decodeURIComponent(request.headers.get("X-Aicat-Account") ?? "");
+  if (expected && expected !== accountId) throw new XApiError("X_ACCOUNT_CHANGED");
+}
+
+async function api(request: Request, url: URL) {
+  if (expectedAuth) {
+    const auth = Buffer.from(request.headers.get("authorization") ?? "");
+    if (auth.length !== expectedAuth.length || !timingSafeEqual(auth, expectedAuth)) {
+      return fail("SERVICE_UNAUTHORIZED", 401);
+    }
+  }
+  const route = url.pathname.slice(4);
+
+  if (request.method === "POST" && route === "connect") {
+    let cfg: Partial<XConfig> = {};
+    try {
+      const text = await request.text();
+      if (text.trim()) {
+        const parsed = JSON.parse(text) as { config?: XConfig };
+        if (parsed.config && typeof parsed.config === "object") cfg = parsed.config;
+      }
+    } catch {
+      return fail("INVALID_REQUEST", 400);
+    }
+    await connect(cfg);
+    return json({
+      id: "xchat",
+      name: "XChat",
+      capabilities: ["rooms", "send"],
+      me: { id: accountId },
+    });
+  }
+
+  if (request.method === "GET" && route === "messages") {
+    checkAccountHeader(request);
+    const rawCursor = url.searchParams.get("cursor") ?? "";
+    const after = rawCursor ? Number(rawCursor) : 0;
+    if (!Number.isInteger(after) || after < 0) return fail("INVALID_REQUEST", 400);
+
+    const pick = () => queueState.items.filter((item) => item.seq > after);
+    let batch = pick();
+    if (batch.length === 0 && !request.signal.aborted) {
+      await waitForMessages(request.signal, longPollMs);
+      batch = pick();
+    }
+    if (batch.length === 0) {
+      return json({ cursor: String(after || Math.max(0, queueState.nextSeq - 1)), messages: [] });
+    }
+    return json({
+      cursor: String(batch[batch.length - 1].seq),
+      messages: batch.map((item) => item.message),
+    });
+  }
+
+  if (request.method === "GET" && route === "room") {
+    checkAccountHeader(request);
+    const roomid = url.searchParams.get("roomid") ?? "";
+    if (!roomid || !client) return fail("INVALID_REQUEST", 400);
+    const peer = peerOf(canonicalRoom(roomid), accountId);
+    if (!peer) return fail("ROOM_NOT_FOUND", 404);
+    const profile = await client.getUserProfile(peer, request.signal);
     const displayName =
       sanitizeText(profile?.name) ||
       (profile?.username ? sanitizeText(`@${profile.username}`) : "") ||
       peer;
     const avatar = httpsUrl(profile?.profile_image_url);
-    const presentation = {
-      roomid: room, name: displayName, avatar, kind: "direct",
-      members: { [peer]: { name: sanitizeText(profile?.name), username: sanitizeText(profile?.username), avatar } },
-    };
-    const signature = JSON.stringify(presentation);
-    if (known?.signature !== signature) {
-      await api.updateRoom(presentation);
-    }
-    presented.set(room, { signature, checked: Date.now() });
-  }
-
-  async function handleEnvelope(envelope: ActivityEnvelope) {
-    const eventUuid = typeof envelope.event_uuid === "string" ? envelope.event_uuid : "";
-    if (!SAFE_EVENT_ID.test(eventUuid)) return;
-    if (cursor.events.includes(eventUuid)) return;
-
-    const eventType = envelope.event_type;
-    if (
-      (eventType !== "chat.received" && eventType !== "chat.sent") ||
-      envelope.filter?.user_id !== accountId ||
-      !envelope.payload?.conversation_id ||
-      !envelope.payload?.encoded_event
-    ) {
-      saveCursor({ ...cursor, events: remember(cursor.events, eventUuid) });
-      return;
-    }
-
-    const room = canonicalRoom(envelope.payload.conversation_id);
-    const peer = peerOf(room, accountId);
-    if (!peer) {
-      saveCursor({ ...cursor, events: remember(cursor.events, eventUuid) });
-      return;
-    }
-
-    let decrypted;
-    try {
-      decrypted = await withCryptoLock(() =>
-        crypto.decryptMessageEvent(
-          room,
-          peer,
-          envelope.payload!.encoded_event!,
-          envelope.payload!.conversation_key_change_event || undefined,
-          signal,
-        ),
-      );
-    } catch (error) {
-      if (error instanceof UnverifiedEventError) {
-        writeQuarantine(api.stateDirectory, room, eventUuid);
-        saveCursor({ ...cursor, events: remember(cursor.events, eventUuid) });
-        return;
-      }
-      throw error;
-    }
-
-    if (!decrypted) {
-      saveCursor({ ...cursor, events: remember(cursor.events, eventUuid) });
-      return;
-    }
-
-    if (cursor.messages.includes(decrypted.id)) {
-      saveCursor({ ...cursor, events: remember(cursor.events, eventUuid) });
-      return;
-    }
-
-    if (decrypted.senderId === peer) {
-      const command = decrypted.text.trim().toUpperCase();
-      if (STOP_COMMANDS.has(command) || START_COMMANDS.has(command)) {
-        if (STOP_COMMANDS.has(command)) stopped[room] = true;
-        else delete stopped[room];
-        savePrivateJSON(stoppedFile, stopped);
-        saveCursor({
-          ...cursor,
-          events: remember(cursor.events, eventUuid),
-          messages: remember(cursor.messages, decrypted.id),
-        });
-        return;
-      }
-      if (stopped[room]) {
-        saveCursor({
-          ...cursor,
-          events: remember(cursor.events, eventUuid),
-          messages: remember(cursor.messages, decrypted.id),
-        });
-        return;
-      }
-    }
-
-    await present(room, peer);
-
-    const record: Record<string, unknown> = {
-      msgid: `x:${decrypted.id}`,
-      from: decrypted.senderId,
-      tolist: [],
-      roomid: room,
-      msgtime: decrypted.createdAtMsec,
-      msgtype: decrypted.link ? "link" : "text",
-      room_type: "direct",
-    };
-    if (decrypted.link) {
-      record.link = decrypted.link;
-    } else {
-      record.text = { content: decrypted.text };
-    }
-    if (decrypted.replyTo) record.reply_to = decrypted.replyTo;
-    if (decrypted.summary) record.summary = decrypted.summary;
-    if (decrypted.senderId === accountId) record.self = true;
-    if (decrypted.createdAtMsec < cursor.baseline) record.historical = true;
-
-    await api.publish([record]);
-    saveCursor({
-      ...cursor,
-      events: remember(cursor.events, eventUuid),
-      messages: remember(cursor.messages, decrypted.id),
+    return json({
+      id: roomid,
+      type: "direct",
+      name: displayName,
+      ...(avatar ? { avatar } : {}),
+      members: [{ id: peer, name: sanitizeText(profile?.name) || displayName, ...(avatar ? { avatar } : {}) }],
     });
   }
 
-  async function loop() {
-    while (!signal.aborted) {
-      try {
-        await runActivityStream({
-          stateDirectory: api.stateDirectory,
-          apiUrl: client.apiUrl,
-          appBearerToken: client.getAppBearerToken(),
-          signal,
-          onConnected: () => api.status("connected"),
-          onEvent: handleEnvelope,
-          onError: (code, limit) => api.status("error", code, limit),
-        });
-      } catch (error) {
-        if (signal.aborted) return;
-        const code = error instanceof XApiError ? error.code : "X_API_REQUEST_FAILED";
-        api.status("error", code);
-        const delay =
-          code === "X_ACCOUNT_CHANGED" || code === "X_AUTH_EXPIRED" || code === "X_TOKEN_REFRESH_FAILED" || code === "X_CRYPTO_INIT_FAILED"
-            ? 30_000
-            : 5_000;
-        try {
-          await sleep(delay, signal);
-        } catch {
-          return;
-        }
-      }
+  if (request.method === "POST" && route === "messages") {
+    checkAccountHeader(request);
+    const req = (await request.json()) as {
+      request_id?: string;
+      roomid?: string;
+      msgtype?: string;
+      text?: { content?: string };
+    };
+    if (!req || typeof req.roomid !== "string" || !req.roomid || typeof req.request_id !== "string" || !req.request_id) {
+      return fail("INVALID_SEND_REQUEST", 400);
     }
+    const now = Date.now();
+    for (const [k, v] of recentRequests) {
+      if (now - v.ts > 600000) recentRequests.delete(k);
+    }
+    const existing = recentRequests.get(req.request_id);
+    if (existing) return json(existing.msgid ? { msgid: existing.msgid } : {});
+
+    if (req.msgtype !== "text" || typeof req.text?.content !== "string" || !req.text.content.trim()) {
+      return fail("X replies currently support non-empty text only", 400);
+    }
+    const room = canonicalRoom(req.roomid);
+    const peer = peerOf(room, accountId);
+    if (!peer) return fail("X supports one-to-one conversation IDs only", 400);
+    if (stopped[room]) return fail("X automatic replies are stopped for this conversation", 400);
+
+    const messageId = await withCryptoLock(async () => {
+      const encrypted = await crypto!.encryptTextMessage(room, peer, req.text!.content!, signal);
+      await client!.sendMessage(room, encrypted, signal);
+      return encrypted.message_id;
+    });
+    recentRequests.set(req.request_id, { ts: now, msgid: messageId });
+    return json({ msgid: messageId });
   }
 
-  return {
-    async open() {
-      try {
-        if (!config.appBearerToken?.trim() || !config.accessToken?.trim() || !config.privateKeyB64?.trim()) {
-          throw new XApiError("X_CONFIG_INVALID");
-        }
-        const opening = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
-        client = new XApiClient(config, api.stateDirectory);
-        const me = await client.getMe(opening);
-        if (!api.userInitiated && me.id !== accountId) throw new XApiError("X_ACCOUNT_CHANGED");
-        accountId = me.id;
-        client.bindAccount(accountId);
-        crypto = new XChatCrypto(accountId, config.privateKeyB64.trim(), client);
-        const signingKeyVersion = await crypto.init(opening);
-        await client.ensureSubscriptions(accountId, opening);
-
-        fs.mkdirSync(api.stateDirectory, { recursive: true, mode: 0o700 });
-        const loadedCursor = loadCursor(api.stateDirectory, accountId);
-        cursorFile = loadedCursor.file;
-        cursor = loadedCursor.state;
-        const loadedStopped = loadStopped(api.stateDirectory, accountId);
-        stoppedFile = loadedStopped.file;
-        stopped = loadedStopped.stopped;
-        api.status("connecting");
-        running = loop();
-        return { values: { accountId, signingKeyVersion } };
-      } catch (error) {
-        if (error instanceof XApiError) throw Error(errorMessages[error.code] ?? error.message);
-        throw error;
-      }
-    },
-
-    async send(req: any) {
-      if (typeof req?.roomid !== "string" || !req.roomid) {
-        throw new Error("INVALID_SEND_REQUEST");
-      }
-      if (req.msgtype !== "text" || typeof req.text?.content !== "string" || !req.text.content.trim()) {
-        throw new Error("X replies currently support non-empty text only");
-      }
-      const room = canonicalRoom(req.roomid);
-      const peer = peerOf(room, accountId);
-      if (!peer) throw new Error("X supports one-to-one conversation IDs only");
-      if (stopped[room]) throw new Error("X automatic replies are stopped for this conversation");
-
-      const messageId = await withCryptoLock(async () => {
-        const encrypted = await crypto.encryptTextMessage(room, peer, req.text.content, signal);
-        await client.sendMessage(room, encrypted, signal);
-        return encrypted.message_id;
-      });
-      return { chatId: room, channel: "xchat", confirmation: "x_api", messageId };
-    },
-
-    async close() {
-      controller.abort();
-      await running.catch(() => {});
-      await withCryptoLock(async () => {
-        crypto?.close();
-      }).catch(() => {});
-    },
-  };
+  return fail("NOT_FOUND", 404);
 }
+
+const server = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  idleTimeout: 120,
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith("/v1/")) return fail("NOT_FOUND", 404);
+    try {
+      return await api(request, url);
+    } catch (error) {
+      if (error instanceof XApiError) {
+        if (error.code === "X_ACCOUNT_CHANGED") return fail(errorMessages[error.code] ?? error.message, 409);
+        if (error.code === "X_CONFIG_INVALID") return fail(errorMessages[error.code] ?? error.message, 400);
+        return fail(errorMessages[error.code] ?? error.message, 500);
+      }
+      return fail(error instanceof Error ? error.message : "X_API_REQUEST_FAILED", 500);
+    }
+  },
+});
+
+if (portFile) {
+  const temp = portFile + ".next";
+  fs.writeFileSync(temp, `http://127.0.0.1:${server.port}\n`, { mode: 0o600 });
+  fs.renameSync(temp, portFile);
+}
+
+async function shutdown() {
+  controller.abort();
+  void server.stop(true);
+  await running.catch(() => {});
+  await withCryptoLock(async () => {
+    crypto?.close();
+  }).catch(() => {});
+}
+process.on("SIGTERM", () => void shutdown());
+process.on("SIGINT", () => void shutdown());
