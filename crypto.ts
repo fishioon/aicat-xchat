@@ -19,9 +19,8 @@ export type DecryptedMessage = {
   conversationId: string;
   createdAtMsec: number;
   text: string;
-  link?: DecryptedLink;
+  links: DecryptedLink[];
   replyTo?: string;
-  summary?: string;
 };
 
 function extractLinks(raw: unknown): DecryptedLink[] {
@@ -47,30 +46,10 @@ function extractLinks(raw: unknown): DecryptedLink[] {
   return links;
 }
 
-function extractReply(raw: unknown, selfId: string): { replyTo?: string; summary?: string } {
-  if (!raw || typeof raw !== "object") return {};
-  const preview = raw as Record<string, any>;
-  const targetId =
-    typeof preview.replyingToMessageId === "string" &&
-    SAFE_EVENT_ID.test(preview.replyingToMessageId) &&
-    preview.replyingToMessageId !== selfId
-      ? `x:${preview.replyingToMessageId}`
-      : undefined;
-  const sender =
-    typeof preview.senderDisplayName === "string" && preview.senderDisplayName.trim()
-      ? preview.senderDisplayName.trim()
-      : typeof preview.senderId === "string"
-        ? preview.senderId.trim()
-        : "";
-  const parts: string[] = [];
-  if (typeof preview.messageText === "string" && preview.messageText.trim()) {
-    parts.push(preview.messageText.trim());
-  }
-  for (const link of extractLinks(preview.attachments)) {
-    parts.push(link.link_url);
-  }
-  const summary = parts.length > 0 ? `引用${sender ? ` ${sender}` : ""}: ${parts.join(" ")}`.slice(0, 2048) : undefined;
-  return { replyTo: targetId, summary };
+function extractReply(raw: unknown, selfId: string): string | undefined {
+  if (!raw || typeof raw !== "object" || !("replyingToMessageId" in raw)) return;
+  const id = raw.replyingToMessageId;
+  if (typeof id === "string" && SAFE_EVENT_ID.test(id) && id !== selfId) return `x:${id}`;
 }
 
 const KEY_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -297,19 +276,14 @@ export class XChatCrypto {
     const createdAtMsec = typeof event.createdAtMsec === "number" ? event.createdAtMsec : Number(event.createdAtMsec);
     if ((!text && links.length === 0) || !Number.isSafeInteger(createdAtMsec)) return null;
 
-    const summaryParts: string[] = [];
-    if (reply.summary) summaryParts.push(reply.summary);
-    if (text && links.length > 0) summaryParts.push(`附件: ${links.map((item) => item.link_url).join(" ")}`);
-
     return {
       id: event.id,
       senderId: event.senderId,
       conversationId: room,
       createdAtMsec,
       text,
-      link: !text && links.length > 0 ? links[0] : undefined,
-      replyTo: reply.replyTo,
-      summary: summaryParts.length > 0 ? summaryParts.join("\n").slice(0, 4096) : undefined,
+      links,
+      replyTo: reply,
     };
   }
 

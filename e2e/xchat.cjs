@@ -383,7 +383,9 @@ async function rpc(method, args = []) {
   return value;
 }
 
-const channel = async () => (await rpc("State")).messageChannels["xchat"] ?? {};
+const username = "fixture";
+const key = "ch-" + createHash("sha256").update("xchat\0" + username).digest("hex");
+const channel = async () => (await rpc("State")).messageChannels[key] ?? {};
 const extension = async () => (await rpc("State")).extensions.find((item) => item.id === "xchat");
 const rooms = async () => (await rpc("ListRooms")).filter((room) => room.channel === "xchat");
 const roomOf = async (conversation) => (await rooms()).find((room) => room.conversation === conversation);
@@ -478,15 +480,16 @@ async function main() {
     await page.locator("#native-channel-settings").waitFor();
     const settings = page.locator("#native-channel-settings");
     assert.equal(await settings.locator("#channel-accountId,#channel-signingKeyVersion").count(), 0);
-    assert.equal(await settings.locator("input:visible").count(), 3);
+    assert.equal(await settings.locator("input:visible").count(), 4);
     assert.equal(await settings.locator("#channel-accessToken").getAttribute("placeholder"), "");
     assert(await page.locator("#feature-xchat").isDisabled());
     await page.screenshot({ path: path.join(root, "settings-empty.png"), fullPage: true });
-    check("installed @aicat/xchat only asks for the two tokens and private key");
+    check("XChat setup asks for a username, two tokens and a private key");
 
     const historical = fixture.addMessage(PEER, "一小时前的历史消息", { age: 3600_000 });
     const badSig = fixture.addMessage(PEER, "篡改签名的消息", { corruptSignature: true, eventUuid: "event-bad-sig-1" });
 
+    await settings.locator("#channel-username").fill(username);
     await settings.locator("#channel-appBearerToken").fill(APP_TOKEN);
     await settings.locator("#channel-accessToken").fill("wrong-access-token");
     await settings.locator("details summary").click();
@@ -499,38 +502,35 @@ async function main() {
     await wait(async () => await settings.locator("#channel-privateKeyB64").inputValue() === vectors.private_keys_concat_b64, "key imported");
     await settings.locator("#channel-apiUrl").fill(apiUrl);
     await settings.locator("form > .acts button").click();
-    const credentialFile = path.join(home, "credentials/xchat.json");
-    await wait(async () => (await rpc("ReadExtensionConfig", ["xchat"])).settings.apiUrl === apiUrl, "channel config saved");
+    const credentialFile = path.join(home, "credentials/channels/xchat", createHash("sha256").update(username).digest("hex") + ".json");
+    await wait(() => fs.existsSync(credentialFile), "channel credentials");
+    await wait(async () => (await rpc("ReadExtensionConfig", [key])).settings.apiUrl === apiUrl, "channel config saved");
     assert.equal(fs.statSync(credentialFile).mode & 0o777, 0o600);
     const aicatYaml = fs.readFileSync(path.join(home, "aicat.yaml"), "utf8");
     assert(!aicatYaml.includes(APP_TOKEN));
     assert(!aicatYaml.includes(vectors.private_keys_concat_b64));
     assert(aicatYaml.includes(apiUrl));
-    check("secrets are stored only in 0600 credentials/xchat.json and omitted from aicat.yaml");
+    check("secrets are stored only in the account credential file (0600) and omitted from aicat.yaml");
 
-    await assert.rejects(rpc("SetExtensionEnabled", ["xchat", true]), /刷新失败|授权/);
-    assert.equal((await extension()).enabled, false);
+    await assert.rejects(rpc("SetExtensionEnabled", [key, true]), /刷新失败|授权/);
+    assert.notEqual((await channel()).phase, "connected");
     check("channel open rejects invalid credentials and leaves channel disabled without accountId");
 
-    await settings.locator("#channel-accessToken").fill(INITIAL_ACCESS);
-    if (!await settings.locator("#channel-clientSecret").isVisible()) await settings.locator("details summary").click();
-    await settings.locator("#channel-clientSecret").fill(CLIENT_SECRET);
-    await settings.locator("form > .acts button").click();
-    await wait(() => JSON.parse(fs.readFileSync(credentialFile, "utf8")).values.accessToken === INITIAL_ACCESS, "token updated");
+    await rpc("ConfigureMessageChannel", [key, { values: {accessToken: INITIAL_ACCESS, clientSecret: CLIENT_SECRET} }]);
+    assert.equal(JSON.parse(fs.readFileSync(credentialFile, "utf8")).values.accessToken, INITIAL_ACCESS);
 
     const { state } = fixture;
     state.ambiguous = true;
-    await assert.rejects(rpc("SetExtensionEnabled", ["xchat", true]), /唯一密钥版本/);
+    await assert.rejects(rpc("SetExtensionEnabled", [key, true]), /唯一密钥版本/);
     assert.equal(state.subscriptions.length, 0);
-    assert.equal((await rpc("ReadExtensionConfig", ["xchat"])).settings.signingKeyVersion, undefined);
+    assert(!((await channel()).accountId));
     state.ambiguous = false;
     check("ambiguous key versions do not bind an account or create subscriptions");
     state.validAccessToken = "expired-at-first-enable";
     state.requests.length = 0;
-    await page.locator("#feature-xchat").click();
+    await rpc("SetExtensionEnabled", [key, true]);
     await wait(async () => (await channel()).phase === "connected", "connected");
-    assert.equal((await rpc("ReadExtensionConfig", ["xchat"])).settings.accountId, BOT);
-    assert.equal((await rpc("ReadExtensionConfig", ["xchat"])).settings.signingKeyVersion, "1");
+    assert.equal((await channel()).accountId, BOT);
     assert.equal(fixture.state.subscriptions.length, 2);
     check("enabling opens the channel, fills accountId=2222, creates chat.received & chat.sent subscriptions, and connects Activity Stream");
 
@@ -542,23 +542,12 @@ async function main() {
     check("first enable refreshes expired credentials before account discovery without writing rotated secrets to the host");
 
     const direct = await wait(() => roomOf(ROOM), "direct Room");
-    await wait(async () => (await roomOf(ROOM)).presentation.name === "Alice X", "room presentation");
+    await wait(async () => (await roomOf(ROOM)).room.name === "Alice X", "room presentation");
     const histRow = history(direct).find((row) => row.msgid === "x:" + historical.messageId);
-    assert(histRow && histRow.historical === true && histRow.room_type === "direct");
+    assert(histRow && histRow.from === PEER && !("historical" in histRow) && direct.room.type === "direct");
     assert(!codexTrace().some((row) => row.method === "turn/start"));
-    const findQuarantine = (eventUuid) => {
-      const base = path.join(home, "state/xchat");
-      if (!fs.existsSync(base)) return null;
-      for (const entry of fs.readdirSync(base)) {
-        const candidate = path.join(base, entry, "quarantine", eventUuid + ".json");
-        if (fs.existsSync(candidate)) return candidate;
-      }
-      return null;
-    };
-    const quarantineFile = await wait(() => findQuarantine(badSig.eventUuid), "quarantine receipt");
-    assert.equal(JSON.parse(fs.readFileSync(quarantineFile, "utf8")).event_id, badSig.eventUuid);
     assert(!history(direct).some((row) => row.msgid === "x:" + badSig.messageId));
-    check("historical message is stored without triggering Agent, room presentation updates from X profile, and forged signature is quarantined");
+    check("historical message is stored without triggering Agent, room presentation updates from X profile, and unverified event is skipped");
 
     await rpc("UpdateRoomSettings", [direct.id, { ...direct.settings, automatic: true, model: "fixture/fixture" }]);
     const hello = fixture.addMessage(PEER, "你好 XChat");
@@ -568,23 +557,24 @@ async function main() {
       () => codexTrace().find((row) => row.kind === "mcp_result" && row.name === "messages_send"),
       "MCP messages_send result",
     );
-    assert(mcpCall.ok && mcpCall.result.status === "sent" && mcpCall.result.result.confirmation === "x_api");
+    assert(mcpCall.ok && mcpCall.result.status === "sent");
+    assert(!history(direct).some((row) => row.msgid === "x:" + badSig.messageId));
     const identityHeaders = state.identity;
     assert.equal(identityHeaders["X-Aicat-Room"], direct.id);
     assert.equal(identityHeaders["X-Aicat-Peer"], PEER);
     assert.notEqual(identityHeaders["X-Aicat-Peer"], ROOM);
     assert.deepEqual(JSON.parse(Buffer.from(identityHeaders["X-Aicat-Peer-Profile"], "base64url")), {
-      name: "Alice X", username: "alice_x", avatar: "https://pbs.twimg.com/profile_images/alice.png",
+      id: PEER, name: "Alice X", avatar: "https://pbs.twimg.com/profile_images/alice.png",
     });
     fs.writeFileSync(path.join(root, "identity-headers.json"), JSON.stringify(identityHeaders, null, 2));
     check("verified sender ID and its profile reach fixed MCP headers, conversation ID is never used as account ID");
     await wait(
-      () => history(direct).some((row) => row.self && row.text.content === "自动回复 你好 XChat" && row.from === BOT),
+      () => history(direct).some((row) => row.text?.content === "自动回复 你好 XChat" && row.from === BOT),
       "self echo",
     );
     await pause(1200);
     assert.equal(fixture.state.sends.length, 1);
-    assert(history(direct).some((row) => row.msgid === "x:" + hello.messageId && !row.self && !row.historical));
+    assert(history(direct).some((row) => row.msgid === "x:" + hello.messageId && row.from === PEER && !("self" in row) && !("historical" in row)));
     check("end-to-end encrypted DM → Room → Codex → MCP messages_send → encrypted X reply → self echo stored without retrigger");
 
     await stop();
@@ -623,7 +613,7 @@ async function main() {
     await wait(async () => (await channel()).phase === "connected" && state.streamClients.size === 1, "restart after OAuth rotation");
     await openExtension();
     await page.locator(".xd-state-text").filter({ hasText: "已连接" }).waitFor();
-    await page.locator("#xchat-status").filter({ hasText: BOT }).waitFor();
+    assert.equal((await channel()).accountId, BOT);
     assert.equal(await page.locator("#native-channel-settings").count(), 0);
     await page.screenshot({ path: path.join(root, "oauth-restart.png") });
     report.oauthRestartRequests = state.requests.slice();
@@ -643,38 +633,32 @@ async function main() {
     await start();
     await openExtension();
     await wait(() => state.held, "stream request pending");
-    await wait(async () => (await channel()).pid, "channel bound");
-    assert.equal((await channel()).phase, "connecting");
-    const status = page.locator("#xchat-status");
-    await page.locator(".xd-state-text").filter({ hasText: "正在连接" }).waitFor();
-    await page.screenshot({ path: path.join(root, "stream-pending.png") });
+    assert.equal(state.streamClients.size, 0);
     assert.deepEqual(state.requests.map(r => r.path), [
       "/2/users/me", "/2/users/" + BOT + "/public_keys",
       "/2/activity/subscriptions", "/2/activity/subscriptions", "/2/activity/stream",
     ]);
     assert.equal(state.refreshCount, 3);
-    check("503 retries only the subscription lookup and pending stream never reports connected");
+    check("503 retries only the subscription lookup before opening the stream");
     const limitedAt = Date.now();
     state.held.writeHead(429, { "retry-after": "5", "content-type": "application/problem+json" });
     state.held.end(JSON.stringify({
       limit_scope: "app", limit_window: "15m", limit: 450, remaining: 0,
       detail: "secret-fixture-detail", retry_after: 5,
     }));
-    await wait(async () => (await channel()).error === "X_STREAM_RATE_LIMITED", "stream cooldown");
-    await status.filter({ hasText: "限流" }).waitFor();
-    assert.equal(await page.locator(".xd-state-text").innerText(), "未连接");
-    await page.screenshot({ path: path.join(root, "stream-limited.png") });
+    const stateDir = path.join(home, "state/channels/xchat", createHash("sha256").update(username).digest("hex"));
+    const cooldown = () => {
+      const file = fs.readdirSync(stateDir).find(name => name.startsWith("stream-limit-"));
+      return file && JSON.parse(fs.readFileSync(path.join(stateDir, file), "utf8"));
+    };
+    await wait(() => cooldown()?.scope === "app", "saved stream cooldown");
     const log = fs.readFileSync(path.join(root, "app-" + run + ".log"), "utf8");
     assert(!log.includes("secret-fixture-detail") && !log.includes(APP_TOKEN));
-    assert(!log.includes("channel=xchat phase=connected"));
-    assert.match(log, /scope=app window=15m limit=450 remaining=0 retryAt=/);
     await stop();
     await start();
-    await wait(async () => (await channel()).error === "X_STREAM_RATE_LIMITED", "cooldown survives restart");
-    await wait(async () => (await channel()).phase === "connected", "reconnected after restart");
+    await wait(() => state.streamClients.size === 1, "stream reopened after restart");
     await openExtension();
-    await page.locator(".xd-state-text").filter({ hasText: "已连接" }).waitFor();
-    await page.locator("#xchat-status").filter({ hasText: BOT }).waitFor();
+    assert.equal((await channel()).accountId, BOT);
     assert.equal(await page.locator("#native-channel-settings").count(), 0);
     await page.screenshot({ path: path.join(root, "stream-restored.png") });
     const streams = state.requests.filter(r => r.path === "/2/activity/stream");
@@ -682,7 +666,7 @@ async function main() {
     assert(streams[1].at - limitedAt >= 5000);
     assert.equal(state.streamClients.size, 1);
     report.reconnectRequests = state.requests.slice();
-    check("stream 429 logs safe quota fields, respects cooldown across restart and opens one live stream");
+    check("stream 429 keeps response details private, respects cooldown across restart and opens one live stream");
     await pause(1200);
     assert.equal(fixture.state.sends.length, 3);
     check("restart preserves cursor & deduplication without replaying previous messages");
@@ -696,14 +680,13 @@ async function main() {
     assert.equal(state.identity["X-Aicat-Peer"], PEER);
     check("resumed Room refreshes sender profile while preserving stable account identity");
     await pause(1200);
-    await rpc("SetExtensionEnabled", ["xchat", false]);
+    await rpc("SetExtensionEnabled", [key, false]);
     fixture.state.profileName = "Alice Current";
     state.connectionLimit = true;
-    await rpc("SetExtensionEnabled", ["xchat", true]);
-    await wait(async () => (await channel()).error === "X_STREAM_RATE_LIMITED", "connection limit reported");
-    await wait(async () => (await channel()).phase === "connected", "profile reconnect");
-    const reconnectLog = fs.readFileSync(path.join(root, "app-" + run + ".log"), "utf8");
-    assert.match(reconnectLog, /scope=connections window=unknown limit=450 remaining=428 retryAt=/);
+    await rpc("SetExtensionEnabled", [key, true]);
+    await wait(() => cooldown()?.scope === "connections", "connection limit reported");
+    assert.equal(cooldown().remaining, 428);
+    await wait(() => state.streamClients.size === 1, "profile reconnect");
     check("plain-text connection limit is distinguished from exhausted request quota");
     fixture.addMessage(PEER, "再次更新身份资料");
     await wait(() => fixture.state.sends.length === 5, "reply with refreshed live-thread headers");

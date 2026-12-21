@@ -5,7 +5,7 @@
 ## 能力范围
 
 - 通过 X Activity Stream（`GET /2/activity/stream?start_time=...`）长连接接收一对一加密文字私信，自动检查并补齐 `chat.received` / `chat.sent` 持久订阅。
-- 严格验签与端到端加解密：双方公钥均参与验签，失败刷新公钥重试一次，仍失败则记录至 `stateDirectory/quarantine/<event_uuid>.json` 并跳过。
+- 严格验签与端到端加解密：双方公钥均参与验签，失败刷新公钥重试一次，仍失败则记录警告并跳过该事件。
 - OAuth 2.0 401 自动刷新并将轮换后的令牌原子持久化在 `stateDirectory`（`0600`），按端点隔离 429 冷却，网络结果未知时不自动重发。
 - 支持 `STOP`/`停止` 与 `START`/`恢复` 会话自动回复暂停命令，状态跨重启保留。
 - 支持通过 MCP `messages_send` 加密外发文字回复。

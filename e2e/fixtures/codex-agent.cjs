@@ -73,14 +73,6 @@ async function processTurn(thread) {
   if (!turn) return;
   const message = turn.messages.at(-1);
   const content = message.text.content;
-  if (content === "forged-target") {
-    await tool(thread, "messages_send", { target_room_id: "not-a-room", text: "forged" });
-    return finish(thread);
-  }
-  if (content === "auth-error") {
-    await tool(thread, "messages_send", { target_room_id: turn.room, text: "自动回复 " + content }, "wrong-token");
-    return finish(thread);
-  }
   await tool(thread, "fixture_identity", {});
   await tool(thread, "messages_send", { target_room_id: turn.room, text: "自动回复 " + content });
   finish(thread);
@@ -100,7 +92,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     if (!p.developerInstructions || !p.developerInstructions.includes("context/messages.log")) {
       throw Error("missing message log policy");
     }
-    const identity = /^roomid: ([0-9a-f]{64})$/.exec(p.developerInstructions.split("\n", 1)[0]);
+    const identity = /^roomid: ([0-9a-f]{32})$/.exec(p.developerInstructions.split("\n", 1)[0]);
     if (!identity) throw Error("missing stable Room ID in thread instructions");
     const id = p.threadId || "thread-" + process.pid + "-" + ++seq;
     threads.set(id, { ...p, roomID: identity[1] });

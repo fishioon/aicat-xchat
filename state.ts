@@ -165,13 +165,3 @@ export function loadOAuthState(
   }
   return null;
 }
-
-export function writeQuarantine(stateDirectory: string, roomId: string, eventId: string): void {
-  if (!SAFE_EVENT_ID.test(eventId)) return;
-  const dir = path.join(stateDirectory, "quarantine");
-  savePrivateJSON(path.join(dir, `${eventId}.json`), {
-    room_id: roomId,
-    event_id: eventId,
-    reason: "signature_or_ciphertext_verification_failed",
-  });
-}

@@ -10,7 +10,6 @@ import {
   remember,
   SAFE_EVENT_ID,
   savePrivateJSON,
-  writeQuarantine,
   type CursorState,
 } from "./state";
 import { sleep, XApiClient, XApiError, type XConfig } from "./x-api";
@@ -165,7 +164,7 @@ async function handleEnvelope(envelope: ActivityEnvelope) {
     );
   } catch (error) {
     if (error instanceof UnverifiedEventError) {
-      writeQuarantine(stateDir, room, eventUuid);
+      console.warn("Skipping unverified XChat event", eventUuid);
       saveCursor({ ...cursor, events: remember(cursor.events, eventUuid) });
       return;
     }
@@ -208,20 +207,25 @@ async function handleEnvelope(envelope: ActivityEnvelope) {
   const record: Record<string, unknown> = {
     msgid: `x:${decrypted.id}`,
     from: decrypted.senderId,
-    tolist: [],
     roomid: room,
     msgtime: decrypted.createdAtMsec,
-    msgtype: decrypted.link ? "link" : "text",
-    room_type: "direct",
   };
-  if (decrypted.link) {
-    record.link = decrypted.link;
+  if (decrypted.links.length > 1 || (decrypted.text && decrypted.links.length)) {
+    record.msgtype = "mixed";
+    record.mixed = {
+      item: [
+        ...(decrypted.text ? [{ msgtype: "text", text: { content: decrypted.text } }] : []),
+        ...decrypted.links.map((link) => ({ msgtype: "link", link })),
+      ],
+    };
+  } else if (decrypted.links.length > 0) {
+    record.msgtype = "link";
+    record.link = decrypted.links[0];
   } else {
+    record.msgtype = "text";
     record.text = { content: decrypted.text };
   }
   if (decrypted.replyTo) record.reply_to = decrypted.replyTo;
-  if (decrypted.summary) record.summary = decrypted.summary;
-  if (decrypted.senderId === accountId) record.self = true;
 
   pushMessage(record);
   saveCursor({
