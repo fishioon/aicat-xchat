@@ -65,7 +65,7 @@ let crypto: XChatCrypto | undefined;
 let running: Promise<void> = Promise.resolve();
 let cryptoQueue: Promise<void> = Promise.resolve();
 const waiters = new Set<() => void>();
-const recentRequests = new Map<string, { ts: number; msgid?: string }>();
+const recentRequests = new Map<string, { ts: number; result: Promise<string> }>();
 
 function withCryptoLock<T>(fn: () => Promise<T>): Promise<T> {
   const next = cryptoQueue.then(fn, fn);
@@ -80,23 +80,27 @@ function saveCursor(next: CursorState) {
 
 function loadQueue(dir: string, id: string): QueueState {
   queueFile = path.join(dir, `queue-${id}.json`);
+  if (!fs.existsSync(queueFile)) return { nextSeq: 1, items: [] };
+  let q: QueueState;
   try {
-    if (fs.existsSync(queueFile)) {
-      const parsed = JSON.parse(fs.readFileSync(queueFile, "utf8")) as QueueState;
-      if (typeof parsed.nextSeq === "number" && Array.isArray(parsed.items)) {
-        return parsed;
-      }
-    }
-  } catch {}
-  return { nextSeq: 1, items: [] };
+    q = JSON.parse(fs.readFileSync(queueFile, "utf8")) as QueueState;
+  } catch {
+    throw new XApiError("X_INVALID_SAVED_STATE");
+  }
+  if (!Number.isSafeInteger(q.nextSeq) || !Array.isArray(q.items) || q.nextSeq <= q.items.length ||
+      q.items.some((item, i) => item.seq !== q.nextSeq - q.items.length + i || !item.message)) {
+    throw new XApiError("X_INVALID_SAVED_STATE");
+  }
+  return q;
 }
 
-const sessions = new Map<string, { token: Buffer; accountId: string }>();
+let sessionToken: Buffer | undefined;
 
 function pushMessage(message: Record<string, unknown>) {
-  const seq = queueState.nextSeq++;
-  queueState.items.push({ seq, message });
-  savePrivateJSON(queueFile, queueState);
+  const seq = queueState.nextSeq;
+  const next = {nextSeq: seq + 1, items: [...queueState.items, { seq, message }]};
+  savePrivateJSON(queueFile, next);
+  queueState = next;
   for (const wake of waiters) wake();
   waiters.clear();
 }
@@ -105,8 +109,8 @@ function acknowledgeCursor(acked: number) {
   if (acked <= 0 || queueState.items.length === 0) return;
   const remaining = queueState.items.filter((item) => item.seq > acked);
   if (remaining.length !== queueState.items.length) {
+    savePrivateJSON(queueFile, {...queueState, items: remaining});
     queueState.items = remaining;
-    savePrivateJSON(queueFile, queueState);
   }
 }
 
@@ -261,7 +265,8 @@ async function connect(rawCfg: Partial<XConfig>) {
   }
   const cfg = rawCfg as XConfig;
   const sig = JSON.stringify(cfg);
-  if (client && accountId && sig === configSignature) {
+  if (client) {
+    if (sig !== configSignature) throw new XApiError("X_CONFIG_INVALID");
     return;
   }
   const opening = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
@@ -293,26 +298,19 @@ function checkSessionAuth(request: Request) {
   const auth = request.headers.get("authorization") ?? "";
   if (!auth.startsWith("Bearer ")) throw Error("SERVICE_UNAUTHORIZED");
   const raw = Buffer.from(auth.slice(7));
-  let matchedAccount: string | null = null;
-  for (const sess of sessions.values()) {
-    if (raw.length === sess.token.length && timingSafeEqual(raw, sess.token)) {
-      matchedAccount = sess.accountId;
-      break;
-    }
+  if (!sessionToken || raw.length !== sessionToken.length || !timingSafeEqual(raw, sessionToken)) {
+    throw Error("SERVICE_UNAUTHORIZED");
   }
-  if (!matchedAccount) throw Error("SERVICE_UNAUTHORIZED");
-  if (matchedAccount !== accountId) throw new XApiError("X_ACCOUNT_CHANGED");
+
 }
 
 async function api(request: Request, url: URL) {
   const route = url.pathname.slice(4);
 
   if (request.method === "POST" && route === "connect") {
-    if (expectedAuth) {
-      const auth = Buffer.from(request.headers.get("authorization") ?? "");
-      if (auth.length !== expectedAuth.length || !timingSafeEqual(auth, expectedAuth)) {
-        return fail("SERVICE_UNAUTHORIZED", 401);
-      }
+    const auth = Buffer.from(request.headers.get("authorization") ?? "");
+    if (!expectedAuth || auth.length !== expectedAuth.length || !timingSafeEqual(auth, expectedAuth)) {
+      return fail("SERVICE_UNAUTHORIZED", 401);
     }
     let username = "";
     let cfg: Partial<XConfig> = {};
@@ -328,13 +326,12 @@ async function api(request: Request, url: URL) {
     }
     if (!username) return fail("INVALID_REQUEST", 400);
     await connect(cfg);
-    const sessionToken = randomBytes(24).toString("hex");
-    sessions.set(username, { token: Buffer.from(sessionToken), accountId });
+    sessionToken ??= Buffer.from(randomBytes(24).toString("hex"));
     return json({
       channel_id: "xchat",
       username,
       name: "XChat",
-      token: sessionToken,
+      token: sessionToken.toString(),
       capabilities: ["rooms", "send"],
       me: { id: accountId },
     });
@@ -345,9 +342,12 @@ async function api(request: Request, url: URL) {
     const rawCursor = url.searchParams.get("cursor") ?? "";
     const after = rawCursor ? Number(rawCursor) : 0;
     if (!Number.isInteger(after) || after < 0) return fail("INVALID_REQUEST", 400);
+    if (after >= queueState.nextSeq || (rawCursor && after < queueState.nextSeq - queueState.items.length - 1)) {
+      return fail("X_INVALID_SAVED_STATE", 400);
+    }
     acknowledgeCursor(after);
 
-    const pick = () => queueState.items.filter((item) => item.seq > after);
+    const pick = () => queueState.items.slice(0, 200);
     let batch = pick();
     if (batch.length === 0 && !request.signal.aborted) {
       await waitForMessages(request.signal, longPollMs);
@@ -399,7 +399,7 @@ async function api(request: Request, url: URL) {
       if (now - v.ts > 600000) recentRequests.delete(k);
     }
     const existing = recentRequests.get(req.request_id);
-    if (existing) return json(existing.msgid ? { msgid: existing.msgid } : {});
+    if (existing) return json({msgid: await existing.result});
 
     if (req.msgtype !== "text" || typeof req.text?.content !== "string" || !req.text.content.trim()) {
       return fail("X replies currently support non-empty text only", 400);
@@ -409,13 +409,13 @@ async function api(request: Request, url: URL) {
     if (!peer) return fail("X supports one-to-one conversation IDs only", 400);
     if (stopped[room]) return fail("X automatic replies are stopped for this conversation", 400);
 
-    const messageId = await withCryptoLock(async () => {
+    const result = withCryptoLock(async () => {
       const encrypted = await crypto!.encryptTextMessage(room, peer, req.text!.content!, signal);
       await client!.sendMessage(room, encrypted, signal);
       return encrypted.message_id;
     });
-    recentRequests.set(req.request_id, { ts: now, msgid: messageId });
-    return json({ msgid: messageId });
+    recentRequests.set(req.request_id, { ts: now, result });
+    return json({ msgid: await result });
   }
 
   return fail("NOT_FOUND", 404);

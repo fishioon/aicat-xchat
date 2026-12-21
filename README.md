@@ -14,6 +14,7 @@
 
 在 `aicat` 扩展详情页填写并保存后点击启用：
 
+- **Username** 是在渠道内唯一的固定逻辑账号。每个账号使用独立的凭据和运行目录。
 - **App Bearer Token**：开发者 App 的 App-only Bearer Token（用于 Activity Stream 与订阅查询）。
 - **OAuth Access Token**：用户 OAuth 2.0 Access Token（需包含 XChat 收发/公钥权限、`dm.read` 与 `offline.access`）。
 - **OAuth Refresh Token / Client ID / Client Secret**：可选，用于 401 自动刷新用户令牌。
@@ -22,11 +23,9 @@
 
 ## 连接与重试
 
-首次启用和重启时，即使 OAuth 令牌已过期，插件也只向宿主回填账号 ID 和匹配的签名密钥版本。轮换的令牌由插件按账号和原始凭据指纹保存。重启时复用已保存的令牌，避免重新绑定引起重复建连。
+插件通过 Channel API v1 返回 username 和 X 的原始用户 ID。OAuth 令牌轮换后写入账号目录的私有文件，重启时按原始凭据指纹加载。平台 ID 变化会拒绝连接。
 
-配套更新 aicat 宿主和 XChat 插件后，消息流接通才会显示“已连接”。正常重启会校验账号、公钥和订阅，然后打开一条消息流。订阅查询收到 HTTP 502、503 或 504 时，插件会在 1 秒、2 秒后分别重试这次查询，最多重试两次。
-
-消息流返回 HTTP 429 时，查看 aicat 日志中的 `channel rate limit`。若响应明确指出连接数已满，日志会显示 `scope=connections`。`app` 和 `user` 分别表示应用和用户额度，`unknown` 表示无法确定。额度或剩余次数缺失时记作 `-1`。`retryAt` 是下次尝试时间，重启仍会沿用。没有有效的服务端等待时间时，插件默认等待 61 秒。
+Activity Stream 收到的消息先持久化到本地队列。每次长轮询最多返回 200 条，收到宿主回传的游标后才删除已确认部分。队列损坏或游标不在可恢复范围内时，请停止渠道，从同一备份恢复宿主游标及队列。
 
 ## 检查与验收
 

@@ -8,7 +8,6 @@ export type XConfig = {
   clientSecret?: string;
   privateKeyB64: string;
   apiUrl?: string;
-  accountId?: string;
 };
 
 export type PublicKeyItem = {
@@ -102,19 +101,17 @@ export class XApiClient {
     this.accessToken = (config.accessToken ?? "").trim();
     this.refreshTokenValue = (config.refreshToken ?? "").trim();
     this.stateDirectory = stateDirectory;
-    this.accountId = config.accountId?.trim();
     this.fingerprint = oauthFingerprint(this.clientId, this.accessToken, this.refreshTokenValue);
-    if (this.accountId) {
-      const loaded = loadOAuthState(this.stateDirectory, this.accountId, this.fingerprint);
-      if (loaded) {
-        this.accessToken = loaded.accessToken;
-        if (loaded.refreshToken) this.refreshTokenValue = loaded.refreshToken;
-      }
+    const loaded = loadOAuthState(this.stateDirectory, this.fingerprint);
+    if (loaded) {
+      this.accountId = loaded.accountId;
+      this.accessToken = loaded.accessToken;
+      if (loaded.refreshToken) this.refreshTokenValue = loaded.refreshToken;
     }
   }
 
   bindAccount(accountId: string): void {
-    if (this.accountId === accountId) return;
+    if (this.accountId && this.accountId !== accountId) throw new XApiError("X_ACCOUNT_CHANGED");
     this.accountId = accountId;
     if (this.tokenRotated) this.saveTokens();
   }
@@ -129,7 +126,7 @@ export class XApiClient {
       refreshToken: this.refreshTokenValue,
       expiresAt: this.expiresAt,
     };
-    savePrivateJSON(oauthPath(this.stateDirectory, this.accountId), next);
+    savePrivateJSON(oauthPath(this.stateDirectory), next);
   }
 
   getAppBearerToken(): string {
@@ -149,7 +146,7 @@ export class XApiClient {
 
   private async doRefresh(signal?: AbortSignal): Promise<void> {
     if (this.accountId) {
-      const loaded = loadOAuthState(this.stateDirectory, this.accountId, this.fingerprint);
+      const loaded = loadOAuthState(this.stateDirectory, this.fingerprint);
       if (loaded && loaded.accessToken !== this.accessToken) {
         this.accessToken = loaded.accessToken;
         if (loaded.refreshToken) this.refreshTokenValue = loaded.refreshToken;

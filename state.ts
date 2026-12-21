@@ -8,7 +8,6 @@ export const SAFE_EVENT_ID = /^[a-zA-Z0-9_-]{1,128}$/;
 export type CursorState = {
   version: 1;
   accountId: string;
-  baseline: number;
   events: string[];
   messages: string[];
 };
@@ -79,7 +78,7 @@ export function loadStreamLimit(directory: string, apiUrl: string, appToken: str
 export function loadCursor(stateDirectory: string, accountId: string): { file: string; state: CursorState } {
   const file = path.join(stateDirectory, `cursor-${accountHash(accountId)}.json`);
   if (!fs.existsSync(file)) {
-    const initial: CursorState = { version: 1, accountId, baseline: Date.now(), events: [], messages: [] };
+    const initial: CursorState = { version: 1, accountId, events: [], messages: [] };
     savePrivateJSON(file, initial);
     return { file, state: initial };
   }
@@ -94,8 +93,6 @@ export function loadCursor(stateDirectory: string, accountId: string): { file: s
     !obj ||
     obj.version !== 1 ||
     obj.accountId !== accountId ||
-    typeof obj.baseline !== "number" ||
-    !Number.isSafeInteger(obj.baseline) ||
     !Array.isArray(obj.events) ||
     !Array.isArray(obj.messages)
   ) {
@@ -106,7 +103,6 @@ export function loadCursor(stateDirectory: string, accountId: string): { file: s
     state: {
       version: 1,
       accountId,
-      baseline: obj.baseline,
       events: obj.events.filter((id): id is string => typeof id === "string" && id.length > 0).slice(-MAX_REMEMBERED),
       messages: obj.messages.filter((id): id is string => typeof id === "string" && id.length > 0).slice(-MAX_REMEMBERED),
     },
@@ -137,29 +133,28 @@ export function loadStopped(stateDirectory: string, accountId: string): { file: 
   return { file, stopped };
 }
 
-export function oauthPath(stateDirectory: string, accountId: string): string {
-  return path.join(stateDirectory, `oauth-${accountHash(accountId)}.json`);
+export function oauthPath(stateDirectory: string): string {
+  return path.join(stateDirectory, "oauth.json");
 }
 
 export function loadOAuthState(
   stateDirectory: string,
-  accountId: string,
   fingerprint: string,
 ): OAuthState | null {
-  const file = oauthPath(stateDirectory, accountId);
+  const file = oauthPath(stateDirectory);
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<OAuthState> | null;
     if (
       parsed &&
       parsed.version === 1 &&
-      parsed.accountId === accountId &&
+      typeof parsed.accountId === "string" && parsed.accountId &&
       parsed.configFingerprint === fingerprint &&
       typeof parsed.accessToken === "string" &&
       parsed.accessToken.length > 0
     ) {
       return {
         version: 1,
-        accountId,
+        accountId: parsed.accountId,
         configFingerprint: fingerprint,
         accessToken: parsed.accessToken,
         refreshToken: typeof parsed.refreshToken === "string" ? parsed.refreshToken : "",
