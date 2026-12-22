@@ -5,6 +5,7 @@ import path from "node:path";
 import { runActivityStream, type ActivityEnvelope } from "./activity-stream";
 import { canonicalRoom, peerOf, UnverifiedEventError, XChatCrypto } from "./crypto";
 import {
+  accountHash,
   loadCursor,
   loadStopped,
   remember,
@@ -14,7 +15,7 @@ import {
 } from "./state";
 import { sleep, XApiClient, XApiError, type XConfig } from "./x-api";
 
-const stateDir = process.env.AICAT_STATE_DIR || path.join(os.tmpdir(), "aicat-xchat");
+const root = process.env.AICAT_STATE_DIR || path.join(os.tmpdir(), "aicat-xchat");
 const token = process.env.AICAT_TOKEN || "";
 const portFile = process.env.AICAT_PORT_FILE || "";
 const expectedAuth = token ? Buffer.from("Bearer " + token) : null;
@@ -52,6 +53,8 @@ const controller = new AbortController();
 const signal = controller.signal;
 
 let accountId = "";
+let stateDir: string;
+let started: Promise<void> | undefined;
 let configSignature = "";
 let cursorFile = "";
 let cursor: CursorState;
@@ -274,15 +277,28 @@ async function connect(rawCfg: Partial<XConfig>) {
     return;
   }
   const opening = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
-  const nextClient = new XApiClient(cfg, stateDir);
+  const nextClient = new XApiClient(cfg, root);
   const me = await nextClient.getMe(opening);
   accountId = me.id;
   nextClient.bindAccount(accountId);
   const nextCrypto = new XChatCrypto(accountId, cfg.privateKeyB64.trim(), nextClient);
   await nextCrypto.init(opening);
-  await nextClient.ensureSubscriptions(accountId, opening);
+  stateDir = path.join(root, accountHash(accountId));
 
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const hash = accountHash(accountId);
+  for (const file of [`cursor-${hash}.json`, `stopped-${hash}.json`, `queue-${accountId}.json`]) {
+    const target = path.join(stateDir, file);
+    if (fs.existsSync(target)) continue;
+    for (const dir of fs.readdirSync(root)) {
+      if (!/^[a-f0-9]{64}$/.test(dir)) continue;
+      const legacy = path.join(root, dir, file);
+      if (fs.existsSync(legacy)) {
+        fs.renameSync(legacy, target);
+        break;
+      }
+    }
+  }
   const loadedCursor = loadCursor(stateDir, accountId);
   cursorFile = loadedCursor.file;
   cursor = loadedCursor.state;
@@ -294,6 +310,10 @@ async function connect(rawCfg: Partial<XConfig>) {
   client = nextClient;
   crypto = nextCrypto;
   configSignature = sig;
+}
+
+async function startPolling() {
+  await client!.ensureSubscriptions(accountId, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
   running = loop();
 }
 
@@ -337,7 +357,7 @@ async function api(request: Request, url: URL) {
       name: "XChat",
       token: sessionToken.toString(),
       capabilities: ["rooms", "send"],
-      me: { id: accountId },
+      account_id: accountId,
     });
   }
 
@@ -349,6 +369,10 @@ async function api(request: Request, url: URL) {
     if (after >= queueState.nextSeq || (rawCursor && after < queueState.nextSeq - queueState.items.length - 1)) {
       return fail("X_INVALID_SAVED_STATE", 400);
     }
+    await (started ??= startPolling().catch(error => {
+      started = undefined;
+      throw error;
+    }));
     acknowledgeCursor(after);
 
     const pick = () => queueState.items.slice(0, 200);

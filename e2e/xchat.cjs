@@ -177,7 +177,7 @@ async function createXFixture() {
         if (method === "initialize") return reply({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } });
         if (method === "tools/list") return reply({ tools: [{ name: "identity", inputSchema: { type: "object" } }] });
         if (method !== "tools/call" || params.name !== "identity") return res.writeHead(400).end();
-        const keys = ["Room", "Channel", "Scope", "Peer", "Peer-Profile", "Peer-Identity"];
+        const keys = ["Room", "Channel", "Username", "Account-Id", "Peer", "Peer-Profile", "Peer-Identity"];
         state.identity = Object.fromEntries(keys.map(k => ["X-Aicat-" + k, req.headers["x-aicat-" + k.toLowerCase()]]));
         reply({ content: [{ type: "text", text: "{}" }] });
       });
@@ -384,7 +384,7 @@ async function rpc(method, args = []) {
 }
 
 const username = "fixture";
-const key = "ch-" + createHash("sha256").update("xchat\0" + username).digest("hex");
+const key = "xchat:" + username;
 const channel = async () => (await rpc("State")).messageChannels[key] ?? {};
 const extension = async () => (await rpc("State")).extensions.find((item) => item.id === "xchat");
 const rooms = async () => (await rpc("ListRooms")).filter((room) => room.channel === "xchat");
@@ -531,6 +531,7 @@ async function main() {
     await rpc("SetExtensionEnabled", [key, true]);
     await wait(async () => (await channel()).phase === "connected", "connected");
     assert.equal((await channel()).accountId, BOT);
+    await wait(() => state.streamClients.size === 1, "started on first poll");
     assert.equal(fixture.state.subscriptions.length, 2);
     check("enabling opens the channel, fills accountId=2222, creates chat.received & chat.sent subscriptions, and connects Activity Stream");
 
@@ -562,9 +563,11 @@ async function main() {
     const identityHeaders = state.identity;
     assert.equal(identityHeaders["X-Aicat-Room"], direct.id);
     assert.equal(identityHeaders["X-Aicat-Peer"], PEER);
+    assert.equal(identityHeaders["X-Aicat-Username"], username);
+    assert.equal(identityHeaders["X-Aicat-Account-Id"], BOT);
     assert.notEqual(identityHeaders["X-Aicat-Peer"], ROOM);
     assert.deepEqual(JSON.parse(Buffer.from(identityHeaders["X-Aicat-Peer-Profile"], "base64url")), {
-      id: PEER, name: "Alice X", avatar: "https://pbs.twimg.com/profile_images/alice.png",
+      name: "Alice X", avatar: "https://pbs.twimg.com/profile_images/alice.png",
     });
     fs.writeFileSync(path.join(root, "identity-headers.json"), JSON.stringify(identityHeaders, null, 2));
     check("verified sender ID and its profile reach fixed MCP headers, conversation ID is never used as account ID");
@@ -646,7 +649,7 @@ async function main() {
       limit_scope: "app", limit_window: "15m", limit: 450, remaining: 0,
       detail: "secret-fixture-detail", retry_after: 5,
     }));
-    const stateDir = path.join(home, "state/channels/xchat", createHash("sha256").update(username).digest("hex"));
+    const stateDir = path.join(home, "state/channels/xchat", createHash("sha256").update(BOT).digest("hex"));
     const cooldown = () => {
       const file = fs.readdirSync(stateDir).find(name => name.startsWith("stream-limit-"));
       return file && JSON.parse(fs.readFileSync(path.join(stateDir, file), "utf8"));

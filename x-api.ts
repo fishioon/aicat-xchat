@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { MAX_TIMER_MS, loadOAuthState, oauthFingerprint, oauthPath, savePrivateJSON, type OAuthState } from "./state";
 
 export type XConfig = {
@@ -100,9 +102,19 @@ export class XApiClient {
     this.clientSecret = (config.clientSecret ?? "").trim();
     this.accessToken = (config.accessToken ?? "").trim();
     this.refreshTokenValue = (config.refreshToken ?? "").trim();
-    this.stateDirectory = stateDirectory;
     this.fingerprint = oauthFingerprint(this.clientId, this.accessToken, this.refreshTokenValue);
-    const loaded = loadOAuthState(this.stateDirectory, this.fingerprint);
+    this.stateDirectory = path.join(stateDirectory, "oauth", this.fingerprint);
+    let loaded = loadOAuthState(this.stateDirectory, this.fingerprint);
+    if (!loaded && fs.existsSync(stateDirectory)) {
+      for (const dir of fs.readdirSync(stateDirectory)) {
+        if (!/^[a-f0-9]{64}$/.test(dir)) continue;
+        loaded = loadOAuthState(path.join(stateDirectory, dir), this.fingerprint);
+        if (loaded) {
+          savePrivateJSON(oauthPath(this.stateDirectory), loaded);
+          break;
+        }
+      }
+    }
     if (loaded) {
       this.accountId = loaded.accountId;
       this.accessToken = loaded.accessToken;
@@ -295,7 +307,7 @@ export class XApiClient {
 
   async getMe(signal?: AbortSignal): Promise<UserProfile> {
     const res = await this.call<{ data?: UserProfile }>("GET", "/2/users/me", undefined, signal);
-    if (!res?.data?.id) throw new XApiError("X_API_REQUEST_FAILED", "Missing user ID from /2/users/me");
+    if (!res?.data?.id || !/^\d+$/.test(res.data.id)) throw new XApiError("X_API_REQUEST_FAILED", "Missing user ID from /2/users/me");
     return res.data;
   }
 
