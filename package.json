@@ -13,6 +13,9 @@
     "api": 4,
     "id": "xchat",
     "entry": "index.ts",
+    "scenes": {
+      "direct": "X 私信，一对一交流，当前渠道只支持发送文本。"
+    },
     "fields": [
       {
         "key": "username",
