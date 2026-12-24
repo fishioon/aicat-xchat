@@ -1,6 +1,6 @@
 {
   "name": "@aicat/xchat",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "type": "module",
   "files": [
     "index.ts",
@@ -12,6 +12,7 @@
   "aicat": {
     "api": 4,
     "id": "xchat",
+    "channel_id": "xchat",
     "entry": "index.ts",
     "scenes": {
       "direct": "X 私信，一对一交流，当前渠道只支持发送文本。"
